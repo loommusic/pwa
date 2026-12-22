@@ -45,6 +45,8 @@ export interface EngineCallbacks {
 export class LoomIosAudioEngine {
   readonly audio: HTMLAudioElement;
   private callbacks: EngineCallbacks | null = null;
+  private currentUrl = '';
+  private retryCount = 0;
   private ctx: AudioContext | null = null;
   private filters: BiquadFilterNode[] = [];
   private dryGain: GainNode | null = null;
@@ -84,9 +86,18 @@ export class LoomIosAudioEngine {
       }
     });
     this.audio.addEventListener('ended', () => this.callbacks?.onEnded());
-    this.audio.addEventListener('error', () =>
-      this.callbacks?.onError('Could not play audio stream')
-    );
+    this.audio.addEventListener('error', () => {
+      // Auto-retry up to 2 times on Worker URLs in case a Cloudflare PoP hit YouTube bot-check
+      if (this.currentUrl && this.retryCount < 2) {
+        this.retryCount += 1;
+        const sep = this.currentUrl.includes('?') ? '&' : '?';
+        this.audio.src = `${this.currentUrl}${sep}_r=${this.retryCount}_${Date.now()}`;
+        this.audio.load();
+        this.audio.play().catch(() => undefined);
+        return;
+      }
+      this.callbacks?.onError('Could not play audio stream');
+    });
   }
 
   setCallbacks(cb: EngineCallbacks): void {
@@ -157,6 +168,8 @@ export class LoomIosAudioEngine {
 
   loadSource(source: ClientAudioSource, track: ApiTrack, fx: StudioFxState, startMs = 0): void {
     this.updateMediaSession(track);
+    this.currentUrl = source.url;
+    this.retryCount = 0;
     if (source.corsFriendly) {
       this.audio.crossOrigin = 'anonymous';
       this.ensureDsp();
