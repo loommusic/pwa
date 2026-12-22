@@ -1208,6 +1208,7 @@ img {
 }
 
 .playlist-art {
+  position: relative;
   width: 100%;
   aspect-ratio: 1;
   border-radius: 18px;
@@ -1215,6 +1216,15 @@ img {
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-sm);
+}
+
+.liked-art-heart {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.24));
 }
 
 .playlist-art img {
@@ -2167,7 +2177,9 @@ img {
 .vl-book-stage {
   position: absolute;
   inset: 0;
-  background: #f4eee1;
+  background-color: #f4eee1;
+  background-size: cover;
+  background-position: center;
   color: #1f1b16;
   display: flex;
   align-items: center;

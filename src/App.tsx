@@ -4,6 +4,7 @@ import {
   BarChart3,
   Check,
   Download,
+  Heart,
   Home,
   Laptop2,
   Library,
@@ -935,7 +936,7 @@ const LoomIosApp: React.FC<{
             <div className="flow-editorial-hero">
               <div
                 className="flow-editorial-bg"
-                style={{ backgroundImage: 'url(./art/my_flow_hero.jpg)' }}
+                style={{ backgroundImage: 'url(./images/playlist-empty.jpg)' }}
               />
               <div className="flow-editorial-overlay" />
               <div className="flow-editorial-body">
@@ -1267,13 +1268,16 @@ const LoomIosApp: React.FC<{
                       className="playlist-card"
                       onClick={() => setLibSub('likes')}
                     >
-                      <div className="playlist-art">
-                        <img src="./art/liked_songs.jpg" alt="Liked Songs" />
+                      <div className="playlist-art liked-art-tile">
+                        <img src="./images/gradient.jpeg" alt="Liked Songs" />
+                        <span className="liked-art-heart" aria-hidden="true">
+                          <Heart size={38} fill="#ffffff" color="#ffffff" />
+                        </span>
                       </div>
                       <div className="playlist-name">Liked Songs</div>
                       <div className="playlist-sub">{likedTracks.length} songs</div>
                     </button>
-                    {playlists.map((pl, i) => {
+                    {playlists.map((pl) => {
                       const covers = (pl.previewCovers ?? []).filter(Boolean).slice(0, 4);
                       return (
                         <button
@@ -1292,7 +1296,7 @@ const LoomIosApp: React.FC<{
                             ) : pl.coverUrl ? (
                               <img src={pl.coverUrl} alt={pl.name} loading="lazy" />
                             ) : (
-                              <img src={`./art/mix_${(i % 3) + 1}.jpg`} alt={pl.name} />
+                              <img src="./images/playlist-empty.jpg" alt={pl.name} />
                             )}
                           </div>
                           <div className="playlist-name">{pl.name}</div>

@@ -575,8 +575,10 @@ const BookCanvas: React.FC<{
     wordLen <= 7 ? 38 : wordLen <= 11 ? 32 : wordLen <= 15 ? 26 : Math.max(19, Math.floor(340 / wordLen));
 
   return (
-    <div className="vl-book-stage">
-      <div className="vl-book-paper-grain" />
+    <div
+      className="vl-book-stage"
+      style={{ backgroundImage: 'url(./images/book-paper.jpg)' }}
+    >
       <div className="vl-book-vignette" />
       <div className="vl-book-page">
         <div className="vl-book-block">

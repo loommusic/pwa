@@ -49,6 +49,7 @@ export class LoomIosAudioEngine {
   private currentUrl = '';
   private retryCount = 0;
   private triedHls = false;
+  private buffering = false;
   private hls: Hls | null = null;
   private ctx: AudioContext | null = null;
   private filters: BiquadFilterNode[] = [];
@@ -65,16 +66,38 @@ export class LoomIosAudioEngine {
 
     this.audio.addEventListener('play', () => {
       if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
+      if (this.audio.readyState >= 3) {
+        this.buffering = false;
+        this.callbacks?.onPlay();
+      }
+    });
+    this.audio.addEventListener('playing', () => {
+      this.buffering = false;
+      if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
       this.callbacks?.onPlay();
     });
+    this.audio.addEventListener('canplay', () => {
+      if (!this.audio.paused) {
+        this.buffering = false;
+        this.callbacks?.onPlay();
+      }
+    });
     this.audio.addEventListener('pause', () => {
+      this.buffering = false;
       if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
       this.callbacks?.onPause();
     });
-    this.audio.addEventListener('waiting', () => this.callbacks?.onBuffering());
+    this.audio.addEventListener('waiting', () => {
+      this.buffering = true;
+      this.callbacks?.onBuffering();
+    });
     this.audio.addEventListener('timeupdate', () => {
       const dur = Number.isFinite(this.audio.duration) ? Math.floor(this.audio.duration * 1000) : 0;
       const pos = Math.floor(this.audio.currentTime * 1000);
+      if (this.buffering && !this.audio.paused && pos > 0) {
+        this.buffering = false;
+        this.callbacks?.onPlay();
+      }
       this.callbacks?.onTime(pos, dur);
       if ('mediaSession' in navigator && 'setPositionState' in navigator.mediaSession && dur > 0) {
         try {
@@ -223,6 +246,7 @@ export class LoomIosAudioEngine {
     this.currentUrl = source.url;
     this.retryCount = 0;
     this.triedHls = false;
+    this.buffering = true;
     if (source.corsFriendly) {
       this.audio.crossOrigin = 'anonymous';
       this.ensureDsp();

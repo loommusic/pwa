@@ -36,7 +36,7 @@ async function getEdgeCachedStream(
   try {
     const cache = (caches as unknown as { default?: Cache }).default;
     if (!cache) return null;
-    const hit = await cache.match(new Request(`${origin}/__cache/stream/${encodeURIComponent(key)}`));
+    const hit = await cache.match(new Request(`${origin}/__cache/v2/stream/${encodeURIComponent(key)}`));
     if (hit) {
       const data = (await hit.json()) as { url?: string; ua?: string };
       if (data.url && data.ua) {
@@ -61,7 +61,7 @@ async function putEdgeCachedStream(
     const cache = (caches as unknown as { default?: Cache }).default;
     if (!cache) return;
     await cache.put(
-      new Request(`${origin}/__cache/stream/${encodeURIComponent(key)}`),
+      new Request(`${origin}/__cache/v2/stream/${encodeURIComponent(key)}`),
       new Response(JSON.stringify({ url, ua }), {
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=720' },
       })
@@ -76,7 +76,7 @@ async function deleteEdgeCachedStream(origin: string, key: string): Promise<void
   try {
     const cache = (caches as unknown as { default?: Cache }).default;
     if (cache) {
-      await cache.delete(new Request(`${origin}/__cache/stream/${encodeURIComponent(key)}`));
+      await cache.delete(new Request(`${origin}/__cache/v2/stream/${encodeURIComponent(key)}`));
     }
   } catch {
     // ignore
@@ -171,6 +171,13 @@ function scoreCandidate(
     'live',
     'concert',
     'tribute',
+    'bercy',
+    'accorhotels',
+    'accor arena',
+    'stade de france',
+    'chopped',
+    'screwed',
+    'type beat',
   ]) {
     if (all.includes(bad) && !tLow.includes(bad)) score -= 250;
   }
@@ -254,7 +261,7 @@ async function getVisitorId(force = false): Promise<string | null> {
   return null;
 }
 
-async function findVideoIds(
+async function findYtmSongIds(
   title: string,
   artist: string,
   targetDurMs: number
@@ -268,7 +275,7 @@ async function findVideoIds(
   const cands: Array<{ vid: string; score: number }> = [];
 
   for (const query of queries) {
-    // 1. YouTube Music official Songs (SOCS=CAI skips EU consent wall on Cloudflare EU edge!)
+    // Tier 1: YouTube Music official Songs ONLY (SOCS=CAI skips EU consent wall!)
     try {
       const res = await fetch('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
         method: 'POST',
@@ -326,73 +333,92 @@ async function findVideoIds(
       // ignore
     }
 
-    if (cands.some((c) => c.score >= 180)) break;
-
-    // 2. Fallback: Standard YouTube WEB search if YTM Songs returned no strong match
-    try {
-      const res = await fetch('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'User-Agent': WEB_UA,
-          Cookie: 'SOCS=CAI',
-        },
-        body: JSON.stringify({
-          context: {
-            client: { clientName: 'WEB', clientVersion: '2.20250319.01.00', hl: 'en', gl: 'US' },
-          },
-          query,
-        }),
-      });
-      if (res.ok) {
-        const json = await res.json();
-        const walkWeb = (o: unknown) => {
-          if (!o || typeof o !== 'object') return;
-          if (Array.isArray(o)) {
-            o.forEach(walkWeb);
-            return;
-          }
-          const rec = o as Record<string, unknown>;
-          if (rec.videoRenderer) {
-            const r = rec.videoRenderer as Record<string, unknown>;
-            const vid = typeof r.videoId === 'string' && r.videoId.length === 11 ? r.videoId : null;
-            if (vid) {
-              const tTexts: string[] = [];
-              collectTexts(r.title, tTexts);
-              const oTexts: string[] = [];
-              collectTexts(r.ownerText, oTexts);
-              const dTexts: string[] = [];
-              collectTexts(r.lengthText, dTexts);
-              const tStr = tTexts[0] || '';
-              const oStr = oTexts[0] || '';
-              const durMs = parseDurMs(dTexts[0] || '');
-              const sc = scoreCandidate(
-                tStr,
-                `${tStr} ${oStr}`,
-                durMs,
-                title,
-                artist,
-                targetDurMs,
-                80
-              );
-              cands.push({ vid, score: sc });
-            }
-          }
-          Object.values(rec).forEach(walkWeb);
-        };
-        walkWeb(json);
-      }
-    } catch {
-      // ignore
-    }
-
-    if (cands.some((c) => c.score >= 180)) break;
+    if (cands.some((c) => c.score >= 220)) break;
   }
 
   cands.sort((a, b) => b.score - a.score);
   const ids: string[] = [];
   for (const c of cands) {
-    // Strictly reject candidates whose title/artist did not match (prevents wrong artist fallback like Madumbi!)
+    if (c.score < 180) continue;
+    if (!ids.includes(c.vid)) ids.push(c.vid);
+    if (ids.length >= 3) break;
+  }
+  return ids;
+}
+
+async function findYtWebIds(
+  title: string,
+  artist: string,
+  targetDurMs: number
+): Promise<string[]> {
+  const cleanTitle = normTitle(title);
+  const query = `${cleanTitle || title} ${artist}`.trim();
+  const cands: Array<{ vid: string; score: number }> = [];
+  try {
+    const res = await fetch('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': WEB_UA,
+        Cookie: 'SOCS=CAI',
+      },
+      body: JSON.stringify({
+        context: {
+          client: { clientName: 'WEB', clientVersion: '2.20250319.01.00', hl: 'en', gl: 'US' },
+        },
+        query,
+      }),
+    });
+    if (res.ok) {
+      const json = await res.json();
+      const walkWeb = (o: unknown) => {
+        if (!o || typeof o !== 'object') return;
+        if (Array.isArray(o)) {
+          o.forEach(walkWeb);
+          return;
+        }
+        const rec = o as Record<string, unknown>;
+        if (rec.videoRenderer) {
+          const r = rec.videoRenderer as Record<string, unknown>;
+          const vid = typeof r.videoId === 'string' && r.videoId.length === 11 ? r.videoId : null;
+          if (vid) {
+            const tTexts: string[] = [];
+            collectTexts(r.title, tTexts);
+            const oTexts: string[] = [];
+            collectTexts(r.ownerText, oTexts);
+            const dTexts: string[] = [];
+            collectTexts(r.lengthText, dTexts);
+            const tStr = tTexts[0] || '';
+            const oStr = oTexts[0] || '';
+            const durMs = parseDurMs(dTexts[0] || '');
+            let sc = scoreCandidate(
+              tStr,
+              `${tStr} ${oStr}`,
+              durMs,
+              title,
+              artist,
+              targetDurMs,
+              80
+            );
+            // Boost official artist channel / Topic channel
+            const oLow = normFull(oStr);
+            const aLow = normTitle(artist);
+            if (aLow && (oLow === aLow || oLow === `${aLow} topic` || oLow.includes(aLow))) {
+              sc += 70;
+            }
+            cands.push({ vid, score: sc });
+          }
+        }
+        Object.values(rec).forEach(walkWeb);
+      };
+      walkWeb(json);
+    }
+  } catch {
+    // ignore
+  }
+  cands.sort((a, b) => b.score - a.score);
+  const ids: string[] = [];
+  for (const c of cands) {
     if (c.score < 160) continue;
     if (!ids.includes(c.vid)) ids.push(c.vid);
     if (ids.length >= 3) break;
@@ -485,7 +511,7 @@ async function resolveAndFetchStream(
       const outHeaders: Record<string, string> = {
         'Content-Type': upstream.headers.get('Content-Type') || 'audio/mp4',
         'Accept-Ranges': 'bytes',
-        'Cache-Control': 'public, max-age=3600',
+        'Cache-Control': 'no-store',
       };
       const cl = upstream.headers.get('Content-Length');
       if (cl) outHeaders['Content-Length'] = cl;
@@ -596,13 +622,13 @@ async function resolveSoundCloudStream(
   title: string,
   artist: string,
   targetDurMs: number
-): Promise<string | null> {
+): Promise<{ url: string; title: string; user: string; verified: boolean } | null> {
   const cid = await getSoundCloudClientId();
   if (!cid) return null;
   const q = encodeURIComponent(`${title} ${artist}`.trim());
   try {
     const res = await fetch(
-      `https://api-v2.soundcloud.com/search/tracks?q=${q}&client_id=${cid}&limit=6`,
+      `https://api-v2.soundcloud.com/search/tracks?q=${q}&client_id=${cid}&limit=8`,
       { headers: { 'User-Agent': WEB_UA } }
     );
     if (!res.ok) return null;
@@ -613,7 +639,7 @@ async function resolveSoundCloudStream(
         full_duration?: number;
         policy?: string;
         track_authorization?: string;
-        user?: { username?: string };
+        user?: { username?: string; verified?: boolean; followers_count?: number };
         media?: {
           transcodings?: Array<{
             url?: string;
@@ -626,23 +652,41 @@ async function resolveSoundCloudStream(
     const items = (data.collection ?? []).filter(
       (it) => it.policy !== 'SNIP' && (it.duration || 0) >= 45_000
     );
-    for (const it of items) {
-      const sc = scoreCandidate(
-        it.title || '',
-        `${it.title || ''} ${it.user?.username || ''}`,
-        it.duration || 0,
-        title,
-        artist,
-        targetDurMs,
-        80
-      );
-      const tLow = fold(title);
+    const tn = normTitle(title);
+    const tnSingular = tn.endsWith('s') && tn.length > 3 ? tn.slice(0, -1) : tn;
+    const tLow = fold(title);
+    const artistLow = normTitle(artist);
+
+    const ranked = items
+      .map((it) => {
+        const scTitleRaw = it.title || '';
+        const scTitleNorm = normTitle(scTitleRaw);
+        const scUser = normFull(it.user?.username || '');
+        let sc = scoreCandidate(
+          scTitleRaw,
+          `${scTitleRaw} ${it.user?.username || ''}`,
+          it.duration || 0,
+          title,
+          artist,
+          targetDurMs,
+          80
+        );
+        // Handle slight singular/plural difference (e.g. "Frontières" vs official PNL "Frontière")
+        if (tnSingular && (scTitleNorm === tnSingular || scTitleNorm === `${tnSingular}s`) && sc < 150) {
+          sc += 260;
+        }
+        const isOfficialUser =
+          artistLow.length > 0 && (scUser === artistLow || scUser.includes(artistLow));
+        if (isOfficialUser) sc += 90;
+        if (isOfficialUser && it.user?.verified) sc += 140;
+        return { it, sc, isOfficialUser };
+      })
+      .sort((a, b) => b.sc - a.sc);
+
+    for (const { it, sc, isOfficialUser } of ranked) {
       const scTitle = fold(it.title || '');
-      const scUser = fold(it.user?.username || '').trim();
-      const artistLow = fold(artist).trim();
       if (scTitle.includes(' x ') && !tLow.includes(' x ')) continue;
-      // Only trust SoundCloud fallback if it's the official artist account OR matches duration tightly (±15s)
-      const isOfficialUser = artistLow.length > 0 && (scUser === artistLow || scUser.includes(artistLow));
+      // Only trust SoundCloud if it's the official artist account OR matches duration tightly (±15s)
       const durOk = targetDurMs > 0 && Math.abs(targetDurMs - (it.duration || 0)) <= 15_000;
       if (!isOfficialUser && !durOk) continue;
       if (sc < 195) continue;
@@ -666,7 +710,14 @@ async function resolveSoundCloudStream(
       );
       if (!stRes.ok) continue;
       const stJson = (await stRes.json()) as { url?: string };
-      if (stJson.url) return stJson.url;
+      if (stJson.url) {
+        return {
+          url: stJson.url,
+          title: it.title || '',
+          user: it.user?.username || '',
+          verified: Boolean(it.user?.verified),
+        };
+      }
     }
   } catch {
     // ignore
@@ -701,7 +752,7 @@ export default {
     const vid = url.searchParams.get('videoId') || '';
 
     const reqRange = request.headers.get('Range');
-    const cacheKey = vid.length === 11 ? vid : `${normTitle(title)}|${normTitle(artist)}`;
+    const cacheKey = title && artist ? `${normTitle(title)}|${normTitle(artist)}` : vid;
 
     // Fast-path: reuse cached resolved googlevideo URL so Range #2, #3 & seeks NEVER hit YouTube player again!
     if (!debug) {
@@ -715,7 +766,7 @@ export default {
             const outHeaders: Record<string, string> = {
               'Content-Type': upstream.headers.get('Content-Type') || 'audio/mp4',
               'Accept-Ranges': 'bytes',
-              'Cache-Control': 'public, max-age=3600',
+              'Cache-Control': 'no-store',
               'X-Loom-Cache': 'HIT',
             };
             const cl = upstream.headers.get('Content-Length');
@@ -734,21 +785,16 @@ export default {
       }
     }
 
-    let vids = vid.length === 11 ? [vid] : await findVideoIds(title, artist, durMs);
-    if (vid.length === 11 && title) {
-      // Also append search candidates in case the stored videoId is region/premium blocked
-      const extra = await findVideoIds(title, artist, durMs);
-      for (const e of extra) {
-        if (!vids.includes(e)) vids.push(e);
-      }
-    }
-    debugLog.push(`vids=${JSON.stringify(vids)}`);
+    // Strict 3-tier cascade (matches Desktop & Android!):
+    // Tier 1: YouTube Music Official Songs ONLY (NEVER blindly trust catalog videoId which may be a YT Web fan upload!)
+    const ytmVids = title ? await findYtmSongIds(title, artist, durMs) : vid.length === 11 ? [vid] : [];
+    debugLog.push(`ytmVids=${JSON.stringify(ytmVids)}`);
 
-    for (const candidate of vids) {
+    for (const candidate of ytmVids) {
       const hit = await resolveAndFetchStream(candidate, reqRange, debug, debugLog);
       if (!hit) continue;
       if (debug) {
-        return new Response(JSON.stringify({ ok: true, candidate, debugLog }, null, 2), {
+        return new Response(JSON.stringify({ ok: true, tier: 'ytm', candidate, debugLog }, null, 2), {
           headers: corsHeaders({ 'Content-Type': 'application/json' }),
         });
       }
@@ -759,18 +805,51 @@ export default {
       }
     }
 
-    // Fallback: SoundCloud direct redirect (0 bandwidth on Worker too!)
-    const scUrl = await resolveSoundCloudStream(title, artist, durMs);
-    if (scUrl) {
+    // Tier 2: SoundCloud Official / Verified (beats random YouTube Web fan reuploads!)
+    const scHit = await resolveSoundCloudStream(title, artist, durMs);
+    if (scHit) {
       if (debug) {
-        return new Response(JSON.stringify({ ok: true, source: 'soundcloud', scUrl, debugLog }, null, 2), {
-          headers: corsHeaders({ 'Content-Type': 'application/json' }),
-        });
+        return new Response(
+          JSON.stringify(
+            {
+              ok: true,
+              tier: 'soundcloud',
+              source: 'soundcloud',
+              scTitle: scHit.title,
+              scUser: scHit.user,
+              scVerified: scHit.verified,
+              scUrl: scHit.url,
+              debugLog,
+            },
+            null,
+            2
+          ),
+          { headers: corsHeaders({ 'Content-Type': 'application/json' }) }
+        );
       }
       return new Response(null, {
         status: 302,
-        headers: corsHeaders({ Location: scUrl }),
+        headers: corsHeaders({ Location: scHit.url, 'Cache-Control': 'no-store' }),
       });
+    }
+
+    // Tier 3: YouTube Web / passed videoId fallback ONLY if neither YTM Official Songs nor SoundCloud had a match
+    const webVids = await findYtWebIds(title, artist, durMs);
+    if (vid.length === 11 && !webVids.includes(vid)) webVids.unshift(vid);
+    debugLog.push(`webVids=${JSON.stringify(webVids)}`);
+    for (const candidate of webVids) {
+      const hit = await resolveAndFetchStream(candidate, reqRange, debug, debugLog);
+      if (!hit) continue;
+      if (debug) {
+        return new Response(JSON.stringify({ ok: true, tier: 'ytweb', candidate, debugLog }, null, 2), {
+          headers: corsHeaders({ 'Content-Type': 'application/json' }),
+        });
+      }
+      if (hit.response) {
+        const mem = resolvedStreamCache.get(candidate);
+        if (mem) ctx.waitUntil(putEdgeCachedStream(url.origin, cacheKey, mem.url, mem.ua));
+        return hit.response;
+      }
     }
 
     return new Response(JSON.stringify({ error: 'No playable stream found', debugLog }, null, 2), {
