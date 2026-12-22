@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import * as api from './api';
 import { DEFAULT_FX, LoomIosAudioEngine } from './audioEngine';
-import { resolveClientAudioUrl } from './audioResolver';
+import { resolveClientAudioSource } from './audioResolver';
 import { AuthScreen } from './components/AuthScreen';
 import { NowPlayingOverlay } from './components/NowPlayingOverlay';
 import { PlatformGate } from './components/PlatformGate';
@@ -137,6 +137,12 @@ const LoomIosApp: React.FC<{
   const [activePlaylist, setActivePlaylist] = useState<{
     playlist: ApiPlaylist;
     items: ApiPlaylistItem[];
+  } | null>(null);
+  const [activeArtist, setActiveArtist] = useState<{
+    name: string;
+    coverUrl: string | null;
+    tracks: ApiTrack[];
+    loading: boolean;
   } | null>(null);
 
   // Search
@@ -286,18 +292,15 @@ const LoomIosApp: React.FC<{
       setDurationMs(track.durationMs || 0);
       setRecentTracks((prev) => [track, ...prev.filter((t) => t.id !== track.id)].slice(0, 30));
 
-      const quality = user?.preferences?.audioQuality || 'high';
-      const reqTrackId = track.id;
-      resolveClientAudioUrl(track, token, quality)
-        .then((resolved) => {
-          engine.loadAndPlay(resolved.url, track, nextFx, startMs, resolved.corsFriendly);
+      resolveClientAudioSource(track, token)
+        .then((source) => {
+          engine.loadSource(source, track, nextFx, startMs);
         })
         .catch(() => {
           setAudioLoading(false);
           setIsPlaying(false);
           showToast(`Could not resolve audio for "${track.title}"`, true);
         });
-      void reqTrackId;
 
       setLyrics(null);
       setLyricsLoading(true);
@@ -373,7 +376,7 @@ const LoomIosApp: React.FC<{
       return;
     }
     if (!currentTrack) return;
-    if (engine.audio.paused) {
+    if (engine.isPaused()) {
       engine.play();
     } else {
       engine.pause();
@@ -392,49 +395,39 @@ const LoomIosApp: React.FC<{
     [remoteTargetId, token, engine]
   );
 
-  // Audio Element event bindings + MediaSession
+  // Unified Audio Engine callbacks (HTML5 + YouTube IFrame) + MediaSession
   useEffect(() => {
-    const a = engine.audio;
-    const onPlay = () => {
-      setIsPlaying(true);
-      setAudioLoading(false);
-    };
-    const onPause = () => setIsPlaying(false);
-    const onWaiting = () => setAudioLoading(true);
-    const onCanPlay = () => setAudioLoading(false);
-    const onTime = () => {
-      setPositionMs(Math.floor(a.currentTime * 1000));
-      if (Number.isFinite(a.duration) && a.duration > 0) {
-        setDurationMs(Math.floor(a.duration * 1000));
-      }
-    };
-    const onEnded = () => {
-      if (sleepEndOfTrack) {
-        setSleepEndOfTrack(false);
+    engine.setCallbacks({
+      onPlay: () => {
+        setIsPlaying(true);
+        setAudioLoading(false);
+      },
+      onPause: () => setIsPlaying(false),
+      onBuffering: () => setAudioLoading(true),
+      onTime: (pos, dur) => {
+        setPositionMs(pos);
+        if (dur > 0) setDurationMs(dur);
+      },
+      onEnded: () => {
+        if (sleepEndOfTrack) {
+          setSleepEndOfTrack(false);
+          setIsPlaying(false);
+          engine.setVolume(1);
+          showToast('Sleep timer ended — playback paused');
+          return;
+        }
+        if (repeat && currentTrack) {
+          playTrackLocal(currentTrack);
+        } else {
+          playNext();
+        }
+      },
+      onError: (msg) => {
+        setAudioLoading(false);
         setIsPlaying(false);
-        engine.setVolume(1);
-        showToast('Sleep timer ended — playback paused');
-        return;
-      }
-      if (repeat && currentTrack) {
-        playTrackLocal(currentTrack);
-      } else {
-        playNext();
-      }
-    };
-    const onError = () => {
-      setAudioLoading(false);
-      setIsPlaying(false);
-      showToast('Could not play audio stream', true);
-    };
-
-    a.addEventListener('play', onPlay);
-    a.addEventListener('pause', onPause);
-    a.addEventListener('waiting', onWaiting);
-    a.addEventListener('canplay', onCanPlay);
-    a.addEventListener('timeupdate', onTime);
-    a.addEventListener('ended', onEnded);
-    a.addEventListener('error', onError);
+        showToast(msg, true);
+      },
+    });
 
     engine.bindMediaSessionHandlers({
       onPlay: () => engine.play(),
@@ -443,16 +436,6 @@ const LoomIosApp: React.FC<{
       onPrev: playPrev,
       onSeek: seekTo,
     });
-
-    return () => {
-      a.removeEventListener('play', onPlay);
-      a.removeEventListener('pause', onPause);
-      a.removeEventListener('waiting', onWaiting);
-      a.removeEventListener('canplay', onCanPlay);
-      a.removeEventListener('timeupdate', onTime);
-      a.removeEventListener('ended', onEnded);
-      a.removeEventListener('error', onError);
-    };
   }, [engine, repeat, currentTrack, sleepEndOfTrack, playNext, playPrev, playTrackLocal, seekTo, showToast]);
 
   // Sleeper countdown & gentle 5s fade-out
@@ -606,6 +589,33 @@ const LoomIosApp: React.FC<{
     }
   };
 
+  const openArtist = async (artistName: string) => {
+    const clean = artistName.trim();
+    if (!clean || !token) return;
+    setNowPlayingOpen(false);
+    setActivePlaylist(null);
+    setActiveArtist({ name: clean, coverUrl: null, tracks: [], loading: true });
+    try {
+      const results = await api.searchTracks(token, clean);
+      const low = clean.toLowerCase();
+      const filtered = results.filter((t) =>
+        t.artists.some((a) => {
+          const al = a.toLowerCase();
+          return al === low || al.includes(low) || low.includes(al);
+        })
+      );
+      const tracks = filtered.length ? filtered : results;
+      setActiveArtist({
+        name: clean,
+        coverUrl: tracks[0]?.coverUrl ?? null,
+        tracks,
+        loading: false,
+      });
+    } catch {
+      setActiveArtist((prev) => (prev ? { ...prev, loading: false } : null));
+    }
+  };
+
   const openPlaylist = async (pl: ApiPlaylist) => {
     if (!token) return;
     try {
@@ -705,7 +715,24 @@ const LoomIosApp: React.FC<{
         )}
         <div className="track-text">
           <div className="track-title">{track.title}</div>
-          <div className="track-artist">{track.artists.join(', ') || 'Unknown artist'}</div>
+          <div className="track-artist">
+            {track.artists.length > 0
+              ? track.artists.map((a, idx) => (
+                  <React.Fragment key={`${a}-${idx}`}>
+                    {idx > 0 && ', '}
+                    <span
+                      className="artist-link"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openArtist(a);
+                      }}
+                    >
+                      {a}
+                    </span>
+                  </React.Fragment>
+                ))
+              : 'Unknown artist'}
+          </div>
         </div>
       </button>
       <button
@@ -758,11 +785,99 @@ const LoomIosApp: React.FC<{
 
       {/* Main Scrollable Content */}
       <main className="ios-content">
-        {tab === 'home' && (
+        {activeArtist ? (
+          <div className="page-stack">
+            <button
+              type="button"
+              className="back-link"
+              onClick={() => setActiveArtist(null)}
+            >
+              <ArrowLeft size={18} />
+              <span>Back</span>
+            </button>
+            <div className="artist-hero">
+              {activeArtist.coverUrl ? (
+                <img src={activeArtist.coverUrl} alt={activeArtist.name} className="artist-hero-img" />
+              ) : (
+                <div className="artist-hero-img cover-fallback large">
+                  {activeArtist.name.slice(0, 1).toUpperCase()}
+                </div>
+              )}
+              <div className="artist-hero-info">
+                <span className="artist-badge">Artist</span>
+                <h1>{activeArtist.name}</h1>
+                <div className="hero-actions">
+                  <button
+                    type="button"
+                    className="primary-btn small"
+                    onClick={() => {
+                      if (activeArtist.tracks.length) {
+                        playTrack(activeArtist.tracks[0], activeArtist.tracks);
+                      }
+                    }}
+                  >
+                    <Play size={14} fill="currentColor" />
+                    <span>Play</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-btn small"
+                    onClick={() => {
+                      if (activeArtist.tracks.length) {
+                        setShuffle(true);
+                        const idx = Math.floor(Math.random() * activeArtist.tracks.length);
+                        playTrack(activeArtist.tracks[idx], activeArtist.tracks);
+                      }
+                    }}
+                  >
+                    <Shuffle size={14} />
+                    <span>Shuffle</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+            <section className="section">
+              <h2 className="section-title">Top Songs</h2>
+              {activeArtist.loading ? (
+                <div className="empty-card">Loading artist discography...</div>
+              ) : (
+                <div className="track-list">
+                  {activeArtist.tracks.map((t) => renderTrackRow(t, activeArtist.tracks))}
+                </div>
+              )}
+            </section>
+          </div>
+        ) : tab === 'home' && (
           <div className="page-stack">
             <h1 className="page-heading">
               {greeting}, {user.displayName || user.username}
             </h1>
+
+            {/* My Flow Hero Banner */}
+            <div
+              className="flow-hero-card"
+              style={{ backgroundImage: 'url(./art/my_flow_hero.jpg)' }}
+              onClick={() => {
+                const pool = recommendations.length ? recommendations : recentTracks;
+                if (pool.length) {
+                  setShuffle(true);
+                  playTrack(pool[0], pool);
+                } else {
+                  setTab('search');
+                }
+              }}
+            >
+              <div className="flow-hero-scrim" />
+              <div className="flow-hero-content">
+                <span className="flow-badge">Personal Mix</span>
+                <h2>My Flow</h2>
+                <p>Endless tracks tailored to your listening vibe.</p>
+                <div className="flow-play-pill">
+                  <Play size={14} fill="currentColor" />
+                  <span>Play Flow</span>
+                </div>
+              </div>
+            </div>
 
             {recentTracks.length > 0 && (
               <section className="section">
@@ -803,7 +918,7 @@ const LoomIosApp: React.FC<{
           </div>
         )}
 
-        {tab === 'search' && (
+        {!activeArtist && tab === 'search' && (
           <div className="page-stack">
             <h1 className="page-heading">Search</h1>
             <form
@@ -825,12 +940,57 @@ const LoomIosApp: React.FC<{
             {searchLoading ? (
               <div className="empty-card">Searching...</div>
             ) : searchResults.length > 0 ? (
-              <section className="section">
-                <h2 className="section-title">Songs</h2>
-                <div className="track-list">
-                  {searchResults.map((t) => renderTrackRow(t, searchResults))}
-                </div>
-              </section>
+              <>
+                {/* Top Result Hero Card */}
+                <section className="section">
+                  <h2 className="section-title">Top Result</h2>
+                  <div
+                    className="top-result-card"
+                    onClick={() => playTrack(searchResults[0], searchResults)}
+                  >
+                    {searchResults[0].coverUrl ? (
+                      <img src={searchResults[0].coverUrl} alt={searchResults[0].title} />
+                    ) : (
+                      <div className="cover-fallback large">♪</div>
+                    )}
+                    <div className="top-result-meta">
+                      <div className="top-result-title">{searchResults[0].title}</div>
+                      <div className="top-result-artist">
+                        {searchResults[0].artists.join(', ') || 'Unknown artist'}
+                      </div>
+                      <div className="hero-actions" style={{ marginTop: 10 }}>
+                        <button
+                          type="button"
+                          className="primary-btn small"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            playTrack(searchResults[0], searchResults);
+                          }}
+                        >
+                          <Play size={14} fill="currentColor" />
+                          <span>Play</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary-btn small"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleStartRadio(searchResults[0]);
+                          }}
+                        >
+                          <span>Radio</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+                <section className="section">
+                  <h2 className="section-title">Songs</h2>
+                  <div className="track-list">
+                    {searchResults.map((t) => renderTrackRow(t, searchResults))}
+                  </div>
+                </section>
+              </>
             ) : (
               <>
                 {recentSearches.length > 0 && (
@@ -870,7 +1030,7 @@ const LoomIosApp: React.FC<{
           </div>
         )}
 
-        {tab === 'library' && (
+        {!activeArtist && tab === 'library' && (
           <div className="page-stack">
             {activePlaylist ? (
               <>
@@ -973,27 +1133,45 @@ const LoomIosApp: React.FC<{
 
                 {libSub === 'playlists' && (
                   <div className="playlist-grid">
-                    {playlists.map((pl) => (
-                      <button
-                        key={pl.id}
-                        type="button"
-                        className="playlist-card"
-                        onClick={() => openPlaylist(pl)}
-                      >
-                        <div className="playlist-art">
-                          {pl.coverUrl ? (
-                            <img src={pl.coverUrl} alt={pl.name} />
-                          ) : (
-                            <div className="cover-fallback large">♪</div>
-                          )}
-                        </div>
-                        <div className="playlist-name">{pl.name}</div>
-                        <div className="playlist-sub">{pl.trackCount ?? 0} songs</div>
-                      </button>
-                    ))}
-                    {playlists.length === 0 && (
-                      <div className="empty-card">No playlists yet — tap New or Import.</div>
-                    )}
+                    {/* Liked Songs Special Card */}
+                    <button
+                      type="button"
+                      className="playlist-card"
+                      onClick={() => setLibSub('likes')}
+                    >
+                      <div className="playlist-art">
+                        <img src="./art/liked_songs.jpg" alt="Liked Songs" />
+                      </div>
+                      <div className="playlist-name">Liked Songs</div>
+                      <div className="playlist-sub">{likedTracks.length} songs</div>
+                    </button>
+                    {playlists.map((pl, i) => {
+                      const covers = (pl.previewCovers ?? []).filter(Boolean).slice(0, 4);
+                      return (
+                        <button
+                          key={pl.id}
+                          type="button"
+                          className="playlist-card"
+                          onClick={() => openPlaylist(pl)}
+                        >
+                          <div className="playlist-art">
+                            {covers.length >= 4 ? (
+                              <div className="mosaic-4">
+                                {covers.map((c, ci) => (
+                                  <img key={ci} src={c} alt="" />
+                                ))}
+                              </div>
+                            ) : pl.coverUrl ? (
+                              <img src={pl.coverUrl} alt={pl.name} />
+                            ) : (
+                              <img src={`./art/mix_${(i % 3) + 1}.jpg`} alt={pl.name} />
+                            )}
+                          </div>
+                          <div className="playlist-name">{pl.name}</div>
+                          <div className="playlist-sub">{pl.trackCount ?? 0} songs</div>
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
 
@@ -1019,7 +1197,7 @@ const LoomIosApp: React.FC<{
           </div>
         )}
 
-        {tab === 'wrapped' && (
+        {!activeArtist && tab === 'wrapped' && (
           <div className="page-stack">
             <h1 className="page-heading">Your Wrapped</h1>
             <div className="segmented-tabs">
@@ -1077,7 +1255,7 @@ const LoomIosApp: React.FC<{
           </div>
         )}
 
-        {tab === 'settings' && (
+        {!activeArtist && tab === 'settings' && (
           <div className="page-stack">
             <h1 className="page-heading">Settings</h1>
 
@@ -1185,6 +1363,14 @@ const LoomIosApp: React.FC<{
           >
             {isPlaying ? <Pause size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" />}
           </button>
+          <div className="mini-progress-track">
+            <div
+              className="mini-progress-fill"
+              style={{
+                width: `${Math.min(100, (positionMs / Math.max(durationMs || currentTrack.durationMs || 1, 1)) * 100)}%`,
+              }}
+            />
+          </div>
         </div>
       )}
 
@@ -1205,6 +1391,7 @@ const LoomIosApp: React.FC<{
             className={`tab-item ${tab === key ? 'active' : ''}`}
             onClick={() => {
               setActivePlaylist(null);
+              setActiveArtist(null);
               setTab(key);
             }}
           >

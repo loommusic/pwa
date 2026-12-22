@@ -1,3 +1,4 @@
+import type { ClientAudioSource } from './audioResolver';
 import type { ApiTrack, StudioFxState } from './types';
 
 export const EQ_FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
@@ -26,34 +27,210 @@ export const DEFAULT_FX: StudioFxState = {
   keepAcrossTracks: false,
 };
 
+interface YTPlayer {
+  loadVideoById(arg: { videoId: string; startSeconds?: number }): void;
+  playVideo(): void;
+  pauseVideo(): void;
+  stopVideo(): void;
+  seekTo(seconds: number, allowSeekAhead: boolean): void;
+  setVolume(vol: number): void;
+  setPlaybackRate(rate: number): void;
+  getCurrentTime(): number;
+  getDuration(): number;
+  getPlayerState(): number;
+}
+
+declare global {
+  interface Window {
+    YT?: {
+      Player: new (
+        el: HTMLElement | string,
+        opts: {
+          height: string | number;
+          width: string | number;
+          videoId?: string;
+          playerVars?: Record<string, number | string>;
+          events?: {
+            onReady?: () => void;
+            onStateChange?: (e: { data: number }) => void;
+            onError?: (e: { data: number }) => void;
+          };
+        }
+      ) => YTPlayer;
+      PlayerState: { ENDED: 0; PLAYING: 1; PAUSED: 2; BUFFERING: 3 };
+    };
+    onYouTubeIframeAPIReady?: () => void;
+  }
+}
+
+export interface EngineCallbacks {
+  onPlay: () => void;
+  onPause: () => void;
+  onBuffering: () => void;
+  onTime: (posMs: number, durMs: number) => void;
+  onEnded: () => void;
+  onError: (msg: string) => void;
+}
+
+let ytApiPromise: Promise<void> | null = null;
+function loadYouTubeIframeApi(): Promise<void> {
+  if (window.YT?.Player) return Promise.resolve();
+  if (ytApiPromise) return ytApiPromise;
+  ytApiPromise = new Promise((resolve) => {
+    const prev = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = () => {
+      prev?.();
+      resolve();
+    };
+    const tag = document.createElement('script');
+    tag.src = 'https://www.youtube.com/iframe_api';
+    document.head.appendChild(tag);
+  });
+  return ytApiPromise;
+}
+
 export class LoomIosAudioEngine {
   readonly audio: HTMLAudioElement;
+  private mode: 'html5' | 'youtube' = 'youtube';
+  private ytPlayer: YTPlayer | null = null;
+  private ytReady = false;
+  private pendingYtLoad: { videoId: string; startSec: number; fx: StudioFxState } | null = null;
+  private ytPollId: number | null = null;
+  private callbacks: EngineCallbacks | null = null;
+
   private ctx: AudioContext | null = null;
-  private source: MediaElementAudioSourceNode | null = null;
   private filters: BiquadFilterNode[] = [];
   private dryGain: GainNode | null = null;
   private wetGain: GainNode | null = null;
-  private convolver: ConvolverNode | null = null;
   private masterGain: GainNode | null = null;
   private dspReady = false;
 
   constructor() {
     this.audio = new Audio();
     this.audio.preload = 'auto';
-    // Critical for iOS Safari inline playback
     this.audio.setAttribute('playsinline', 'true');
     this.audio.setAttribute('webkit-playsinline', 'true');
+
+    // Bind HTML5 events
+    this.audio.addEventListener('play', () => {
+      if (this.mode === 'html5') this.callbacks?.onPlay();
+    });
+    this.audio.addEventListener('pause', () => {
+      if (this.mode === 'html5') this.callbacks?.onPause();
+    });
+    this.audio.addEventListener('waiting', () => {
+      if (this.mode === 'html5') this.callbacks?.onBuffering();
+    });
+    this.audio.addEventListener('timeupdate', () => {
+      if (this.mode === 'html5') {
+        const dur = Number.isFinite(this.audio.duration) ? Math.floor(this.audio.duration * 1000) : 0;
+        this.callbacks?.onTime(Math.floor(this.audio.currentTime * 1000), dur);
+      }
+    });
+    this.audio.addEventListener('ended', () => {
+      if (this.mode === 'html5') this.callbacks?.onEnded();
+    });
+    this.audio.addEventListener('error', () => {
+      if (this.mode === 'html5') this.callbacks?.onError('Audio playback error');
+    });
+
+    // Pre-initialize hidden 1x1 YouTube IFrame player for instant playback
+    this.initYouTubePlayer();
+  }
+
+  setCallbacks(cb: EngineCallbacks): void {
+    this.callbacks = cb;
+  }
+
+  private initYouTubePlayer(): void {
+    loadYouTubeIframeApi().then(() => {
+      if (this.ytPlayer || !window.YT?.Player) return;
+      let host = document.getElementById('loom-yt-host');
+      if (!host) {
+        host = document.createElement('div');
+        host.id = 'loom-yt-host';
+        host.style.cssText =
+          'position:fixed;width:1px;height:1px;opacity:0.001;pointer-events:none;bottom:0;right:0;overflow:hidden;';
+        document.body.appendChild(host);
+      }
+      this.ytPlayer = new window.YT.Player(host, {
+        height: 1,
+        width: 1,
+        playerVars: {
+          autoplay: 1,
+          controls: 0,
+          disablekb: 1,
+          fs: 0,
+          iv_load_policy: 3,
+          modestbranding: 1,
+          playsinline: 1,
+          rel: 0,
+        },
+        events: {
+          onReady: () => {
+            this.ytReady = true;
+            if (this.pendingYtLoad) {
+              const p = this.pendingYtLoad;
+              this.pendingYtLoad = null;
+              this.ytPlayer?.loadVideoById({ videoId: p.videoId, startSeconds: p.startSec });
+              this.applyFx(p.fx);
+            }
+          },
+          onStateChange: (e) => {
+            if (this.mode !== 'youtube') return;
+            if (e.data === 1) {
+              this.callbacks?.onPlay();
+              this.startYtPolling();
+            } else if (e.data === 2) {
+              this.callbacks?.onPause();
+              this.stopYtPolling();
+            } else if (e.data === 3) {
+              this.callbacks?.onBuffering();
+            } else if (e.data === 0) {
+              this.stopYtPolling();
+              this.callbacks?.onEnded();
+            }
+          },
+          onError: () => {
+            if (this.mode === 'youtube') {
+              this.callbacks?.onError('YouTube could not play this track');
+            }
+          },
+        },
+      });
+    });
+  }
+
+  private startYtPolling(): void {
+    if (this.ytPollId !== null) return;
+    this.ytPollId = window.setInterval(() => {
+      if (this.mode !== 'youtube' || !this.ytPlayer || !this.ytReady) return;
+      try {
+        const pos = Math.floor((this.ytPlayer.getCurrentTime() || 0) * 1000);
+        const dur = Math.floor((this.ytPlayer.getDuration() || 0) * 1000);
+        this.callbacks?.onTime(pos, dur);
+      } catch {
+        // ignore
+      }
+    }, 180);
+  }
+
+  private stopYtPolling(): void {
+    if (this.ytPollId !== null) {
+      window.clearInterval(this.ytPollId);
+      this.ytPollId = null;
+    }
   }
 
   private ensureDsp(): void {
     if (this.dspReady) {
-      if (this.ctx && this.ctx.state === 'suspended') {
-        this.ctx.resume().catch(() => undefined);
-      }
+      if (this.ctx?.state === 'suspended') this.ctx.resume().catch(() => undefined);
       return;
     }
     try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return;
       const ctx = new AudioCtx();
       const source = ctx.createMediaElementSource(this.audio);
@@ -73,7 +250,16 @@ export class LoomIosAudioEngine {
       masterGain.gain.value = 1;
 
       const convolver = ctx.createConvolver();
-      convolver.buffer = this.buildReverbImpulse(ctx, 2.2, 2.8);
+      const rate = ctx.sampleRate;
+      const len = Math.floor(rate * 2.2);
+      const impulse = ctx.createBuffer(2, len, rate);
+      for (let ch = 0; ch < 2; ch++) {
+        const data = impulse.getChannelData(ch);
+        for (let i = 0; i < len; i++) {
+          data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.8);
+        }
+      }
+      convolver.buffer = impulse;
 
       let node: AudioNode = source;
       for (const f of filters) {
@@ -88,77 +274,88 @@ export class LoomIosAudioEngine {
       masterGain.connect(ctx.destination);
 
       this.ctx = ctx;
-      this.source = source;
       this.filters = filters;
       this.dryGain = dryGain;
       this.wetGain = wetGain;
-      this.convolver = convolver;
       this.masterGain = masterGain;
       this.dspReady = true;
     } catch {
-      // Fallback gracefully to native HTMLAudioElement playback without DSP
+      // Fallback to native audio
     }
   }
 
-  private buildReverbImpulse(ctx: AudioContext, seconds: number, decay: number): AudioBuffer {
-    const rate = ctx.sampleRate;
-    const len = Math.floor(rate * seconds);
-    const impulse = ctx.createBuffer(2, len, rate);
-    for (let ch = 0; ch < 2; ch++) {
-      const data = impulse.getChannelData(ch);
-      for (let i = 0; i < len; i++) {
-        data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+  loadSource(source: ClientAudioSource, track: ApiTrack, fx: StudioFxState, startMs = 0): void {
+    this.updateMediaSession(track);
+    if (source.kind === 'html5') {
+      this.stopYtPolling();
+      try { this.ytPlayer?.pauseVideo(); } catch { /* ignore */ }
+      this.mode = 'html5';
+      if (source.corsFriendly) {
+        this.audio.crossOrigin = 'anonymous';
+        this.ensureDsp();
+      } else {
+        this.audio.removeAttribute('crossorigin');
+      }
+      this.audio.src = source.url;
+      this.applyFx(fx);
+      this.audio.load();
+      if (startMs > 1200) {
+        const onMeta = () => {
+          this.audio.removeEventListener('loadedmetadata', onMeta);
+          try { this.audio.currentTime = startMs / 1000; } catch { /* ignore */ }
+        };
+        this.audio.addEventListener('loadedmetadata', onMeta);
+      }
+      this.audio.play().catch(() => undefined);
+    } else {
+      this.audio.pause();
+      this.mode = 'youtube';
+      const startSec = startMs > 1200 ? Math.floor(startMs / 1000) : 0;
+      if (this.ytPlayer && this.ytReady) {
+        this.ytPlayer.loadVideoById({ videoId: source.videoId, startSeconds: startSec });
+        this.ytPlayer.playVideo();
+        this.applyFx(fx);
+      } else {
+        this.pendingYtLoad = { videoId: source.videoId, startSec, fx };
+        this.initYouTubePlayer();
       }
     }
-    return impulse;
-  }
-
-  loadAndPlay(
-    url: string,
-    track: ApiTrack,
-    fx: StudioFxState,
-    startMs = 0,
-    corsFriendly = false
-  ): void {
-    if (corsFriendly) {
-      this.audio.crossOrigin = 'anonymous';
-      this.ensureDsp();
-    } else {
-      this.audio.removeAttribute('crossorigin');
-    }
-    this.audio.src = url;
-    this.applyFx(fx);
-    this.audio.load();
-    if (startMs > 1200) {
-      const onLoaded = () => {
-        this.audio.removeEventListener('loadedmetadata', onLoaded);
-        try {
-          this.audio.currentTime = startMs / 1000;
-        } catch {
-          // ignore
-        }
-      };
-      this.audio.addEventListener('loadedmetadata', onLoaded);
-    }
-    this.audio.play().catch(() => undefined);
-    this.updateMediaSession(track);
   }
 
   play(): void {
-    this.ensureDsp();
-    this.audio.play().catch(() => undefined);
+    if (this.mode === 'html5') {
+      this.audio.play().catch(() => undefined);
+    } else if (this.ytPlayer && this.ytReady) {
+      this.ytPlayer.playVideo();
+    }
   }
 
   pause(): void {
-    this.audio.pause();
+    if (this.mode === 'html5') {
+      this.audio.pause();
+    } else if (this.ytPlayer && this.ytReady) {
+      this.ytPlayer.pauseVideo();
+    }
+  }
+
+  isPaused(): boolean {
+    if (this.mode === 'html5') return this.audio.paused;
+    if (this.ytPlayer && this.ytReady) {
+      try {
+        return this.ytPlayer.getPlayerState() !== 1;
+      } catch {
+        return true;
+      }
+    }
+    return true;
   }
 
   seekMs(ms: number): void {
-    if (!Number.isFinite(ms)) return;
-    try {
-      this.audio.currentTime = Math.max(0, ms / 1000);
-    } catch {
-      // ignore
+    const sec = Math.max(0, ms / 1000);
+    if (this.mode === 'html5') {
+      try { this.audio.currentTime = sec; } catch { /* ignore */ }
+    } else if (this.ytPlayer && this.ytReady) {
+      try { this.ytPlayer.seekTo(sec, true); } catch { /* ignore */ }
     }
   }
 
@@ -168,22 +365,36 @@ export class LoomIosAudioEngine {
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(clamped, this.ctx.currentTime, 0.05);
     }
+    if (this.ytPlayer && this.ytReady) {
+      try { this.ytPlayer.setVolume(Math.round(clamped * 100)); } catch { /* ignore */ }
+    }
   }
 
   applyFx(fx: StudioFxState): void {
+    const rate = Math.max(0.5, Math.min(2.0, fx.speed));
     const el = this.audio as HTMLAudioElement & {
       preservesPitch?: boolean;
       webkitPreservesPitch?: boolean;
     };
-    el.playbackRate = Math.max(0.5, Math.min(2.0, fx.speed));
+    el.playbackRate = rate;
     el.preservesPitch = fx.preservePitch;
     el.webkitPreservesPitch = fx.preservePitch;
+
+    if (this.ytPlayer && this.ytReady) {
+      try {
+        // Snap to YouTube's supported playback rates (0.5, 0.75, 1, 1.25, 1.5, 2)
+        const supported = [0.5, 0.75, 1, 1.25, 1.5, 2];
+        const closest = supported.reduce((a, b) => (Math.abs(b - rate) < Math.abs(a - rate) ? b : a));
+        this.ytPlayer.setPlaybackRate(closest);
+      } catch {
+        // ignore
+      }
+    }
 
     if (!this.dspReady || !this.ctx) return;
     const now = this.ctx.currentTime;
     this.filters.forEach((f, i) => {
-      const gain = fx.eqEnabled ? fx.eqBands[i] ?? 0 : 0;
-      f.gain.setTargetAtTime(gain, now, 0.04);
+      f.gain.setTargetAtTime(fx.eqEnabled ? fx.eqBands[i] ?? 0 : 0, now, 0.04);
     });
     if (this.dryGain && this.wetGain) {
       this.dryGain.gain.setTargetAtTime(fx.reverb ? 0.72 : 1.0, now, 0.06);
@@ -199,9 +410,7 @@ export class LoomIosAudioEngine {
         artist: track.artists.join(', ') || 'Unknown artist',
         album: track.album || 'Loom',
         artwork: track.coverUrl
-          ? [
-              { src: track.coverUrl, sizes: '512x512', type: 'image/jpeg' },
-            ]
+          ? [{ src: track.coverUrl, sizes: '512x512', type: 'image/jpeg' }]
           : [{ src: './icons/icon-512.png', sizes: '512x512', type: 'image/png' }],
       });
     } catch {
@@ -226,7 +435,7 @@ export class LoomIosAudioEngine {
         if (typeof d.seekTime === 'number') handlers.onSeek(d.seekTime * 1000);
       });
     } catch {
-      // ignore unsupported handlers
+      // ignore
     }
   }
 }

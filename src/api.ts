@@ -134,6 +134,25 @@ export async function fetchTrackRadio(token: string, trackId: string): Promise<A
   return res.tracks ?? [];
 }
 
+export async function resolveTrackYouTubeId(
+  token: string,
+  track: ApiTrack
+): Promise<string | null> {
+  try {
+    const params = new URLSearchParams({
+      title: track.title,
+      artist: track.artists[0] ?? '',
+    });
+    const res = await apiFetch<{ videoId?: string }>(
+      `/tracks/${encodeURIComponent(track.id)}/yt-id?${params.toString()}`,
+      token
+    );
+    return res.videoId ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export async function resolveTrackStreamJson(
   token: string,
   trackId: string,
