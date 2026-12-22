@@ -42,16 +42,25 @@ export interface LyricsSyllable {
   endMs: number;
 }
 
+export interface LyricWord {
+  text: string;
+  startMs: number;
+  endMs: number;
+  syllables?: LyricsSyllable[];
+}
+
 export interface SyncedLyricLine {
   startMs: number;
   endMs?: number;
   text: string;
   isInstrumental?: boolean;
+  words?: LyricWord[];
   syllables?: LyricsSyllable[];
 }
 
 export interface ApiLyrics {
   syncType: string;
+  offsetMs?: number;
   plainText?: string | null;
   syncedLines: SyncedLyricLine[];
 }
@@ -92,6 +101,8 @@ export interface StudioFxState {
   keepAcrossTracks: boolean;
 }
 
+export type VisualLyricsMode = 'tunnel' | 'book';
+
 export interface AccentPreset {
   name: string;
   hex: string;
@@ -99,15 +110,16 @@ export interface AccentPreset {
   soft: string;
 }
 
+// Exact match with Loom Android Theme.kt LOOM_ACCENT_PRESETS
 export const ACCENT_PRESETS: AccentPreset[] = [
-  { name: 'Peach', hex: '#EE7D52', hover: '#DE6A3E', soft: 'rgba(238, 125, 82, 0.14)' },
-  { name: 'Rose', hex: '#E11D48', hover: '#BE123C', soft: 'rgba(225, 29, 72, 0.14)' },
-  { name: 'Violet', hex: '#7C3AED', hover: '#6D28D9', soft: 'rgba(124, 58, 237, 0.14)' },
-  { name: 'Ocean', hex: '#2563EB', hover: '#1D4ED8', soft: 'rgba(37, 99, 235, 0.14)' },
-  { name: 'Emerald', hex: '#059669', hover: '#047857', soft: 'rgba(5, 150, 105, 0.14)' },
-  { name: 'Amber', hex: '#D97706', hover: '#B45309', soft: 'rgba(217, 119, 6, 0.14)' },
-  { name: 'Teal', hex: '#0D9488', hover: '#0F766E', soft: 'rgba(13, 148, 136, 0.14)' },
-  { name: 'Crimson', hex: '#DC2626', hover: '#B91C1C', soft: 'rgba(220, 38, 38, 0.14)' },
+  { name: 'Loom Peach', hex: '#EE7D52', hover: '#DF6B3E', soft: 'rgba(238, 125, 82, 0.14)' },
+  { name: 'Electric Indigo', hex: '#6366F1', hover: '#4F46E5', soft: 'rgba(99, 102, 241, 0.14)' },
+  { name: 'Emerald Mint', hex: '#10B981', hover: '#059669', soft: 'rgba(16, 185, 129, 0.14)' },
+  { name: 'Rose Crimson', hex: '#F43F5E', hover: '#E11D48', soft: 'rgba(244, 63, 94, 0.14)' },
+  { name: 'Cobalt Sky', hex: '#3B82F6', hover: '#2563EB', soft: 'rgba(59, 130, 246, 0.14)' },
+  { name: 'Amber Gold', hex: '#F59E0B', hover: '#D97706', soft: 'rgba(245, 158, 11, 0.14)' },
+  { name: 'Amethyst', hex: '#A855F7', hover: '#9333EA', soft: 'rgba(168, 85, 247, 0.14)' },
+  { name: 'Coral Sunset', hex: '#FB7185', hover: '#F43F5E', soft: 'rgba(251, 113, 133, 0.14)' },
 ];
 
 export type TabKey = 'home' | 'search' | 'library' | 'wrapped' | 'settings';

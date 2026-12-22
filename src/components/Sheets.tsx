@@ -1,5 +1,7 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
+  BookOpen,
+  Check,
   Flag,
   Heart,
   Laptop2,
@@ -9,11 +11,37 @@ import {
   Radio,
   SkipForward,
   Smartphone,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
 import { EQ_FREQS, EQ_PRESETS } from '../audioEngine';
-import type { ApiConnectDevice, ApiPlaylist, ApiTrack, StudioFxState } from '../types';
+import type {
+  ApiConnectDevice,
+  ApiPlaylist,
+  ApiTrack,
+  StudioFxState,
+  VisualLyricsMode,
+} from '../types';
+
+export const LoomSwitch: React.FC<{
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label: string;
+}> = ({ checked, onChange, label }) => (
+  <button
+    type="button"
+    role="switch"
+    aria-checked={checked}
+    className="toggle-row"
+    onClick={() => onChange(!checked)}
+  >
+    <span>{label}</span>
+    <span className={`loom-switch ${checked ? 'on' : ''}`}>
+      <span className="loom-switch-thumb" />
+    </span>
+  </button>
+);
 
 export const TrackActionSheet: React.FC<{
   track: ApiTrack;
@@ -69,7 +97,11 @@ export const TrackActionSheet: React.FC<{
           <span>Start Track Radio</span>
         </button>
         <button type="button" onClick={() => { onToggleLike(); onClose(); }}>
-          <Heart size={18} fill={isLiked ? 'currentColor' : 'none'} />
+          <Heart
+            size={18}
+            fill={isLiked ? 'var(--accent)' : 'none'}
+            color={isLiked ? 'var(--accent)' : 'currentColor'}
+          />
           <span>{isLiked ? 'Remove from Liked Songs' : 'Add to Liked Songs'}</span>
         </button>
         <button type="button" onClick={onAddToPlaylist}>
@@ -101,22 +133,29 @@ export const TrackActionSheet: React.FC<{
 
 export const StudioToolsSheet: React.FC<{
   fx: StudioFxState;
+  hasTrack: boolean;
+  hasSyncedLyrics: boolean;
   sleepRemainingSec: number | null;
   sleepEndOfTrack: boolean;
   onChangeFx: (next: StudioFxState) => void;
   onSetSleepMinutes: (minutes: number | null) => void;
   onToggleSleepEndOfTrack: () => void;
+  onOpenVisualLyrics: (mode: VisualLyricsMode) => void;
   onClose: () => void;
 }> = ({
   fx,
+  hasTrack,
+  hasSyncedLyrics,
   sleepRemainingSec,
   sleepEndOfTrack,
   onChangeFx,
   onSetSleepMinutes,
   onToggleSleepEndOfTrack,
+  onOpenVisualLyrics,
   onClose,
 }) => {
-  const [tab, setTab] = React.useState<'speed' | 'eq' | 'sleeper'>('speed');
+  const [tab, setTab] = useState<'speed' | 'eq' | 'sleeper'>('speed');
+  const tabIndex = tab === 'speed' ? 0 : tab === 'eq' ? 1 : 2;
 
   const fmtTimer = (sec: number) => {
     const m = Math.floor(sec / 60);
@@ -130,12 +169,54 @@ export const StudioToolsSheet: React.FC<{
         <div className="sheet-handle" />
         <div className="sheet-title-row">
           <h3>Studio Tools</h3>
-          <button type="button" className="icon-btn" onClick={onClose}>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
             <X size={20} />
           </button>
         </div>
 
-        <div className="segmented-tabs">
+        {/* Visual Lyrics Launcher Card (separate from Classic Lyrics, matches Android Studio Tools!) */}
+        {hasTrack && (
+          <div className="studio-visual-card">
+            <div className="studio-visual-head">
+              <Sparkles size={16} color="var(--accent)" />
+              <span>Visual Lyrics Stage</span>
+              {!hasSyncedLyrics && <span className="studio-badge-muted">No synced lyrics</span>}
+            </div>
+            <div className="studio-visual-btns">
+              <button
+                type="button"
+                className="studio-visual-btn"
+                disabled={!hasSyncedLyrics}
+                onClick={() => {
+                  onClose();
+                  onOpenVisualLyrics('tunnel');
+                }}
+              >
+                <Sparkles size={15} />
+                <span>3D Tunnel</span>
+              </button>
+              <button
+                type="button"
+                className="studio-visual-btn"
+                disabled={!hasSyncedLyrics}
+                onClick={() => {
+                  onClose();
+                  onOpenVisualLyrics('book');
+                }}
+              >
+                <BookOpen size={15} />
+                <span>Vintage Book</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Animated Sliding-Pill Segmented Control */}
+        <div className="segmented-tabs cols-3">
+          <div
+            className="segmented-indicator"
+            style={{ transform: `translateX(${tabIndex * 100}%)` }}
+          />
           <button type="button" className={tab === 'speed' ? 'active' : ''} onClick={() => setTab('speed')}>
             Speed &amp; FX
           </button>
@@ -147,171 +228,170 @@ export const StudioToolsSheet: React.FC<{
           </button>
         </div>
 
-        {tab === 'speed' && (
-          <div className="studio-section">
-            <div className="preset-grid">
-              {[
-                { label: 'Normal', speed: 1.0, preservePitch: true, reverb: false },
-                { label: 'Slowed', speed: 0.85, preservePitch: false, reverb: true },
-                { label: 'Sped Up', speed: 1.2, preservePitch: false, reverb: false },
-                { label: 'Nightcore', speed: 1.3, preservePitch: false, reverb: false },
-              ].map((p) => (
-                <button
-                  key={p.label}
-                  type="button"
-                  className={`chip-btn ${Math.abs(fx.speed - p.speed) < 0.02 && fx.reverb === p.reverb ? 'active' : ''}`}
-                  onClick={() =>
-                    onChangeFx({
-                      ...fx,
-                      speed: p.speed,
-                      preservePitch: p.preservePitch,
-                      reverb: p.reverb,
-                    })
-                  }
-                >
-                  {p.label}
-                </button>
-              ))}
-            </div>
-
-            <div className="slider-row">
-              <div className="slider-head">
-                <span>Playback Speed</span>
-                <strong>{fx.speed.toFixed(2)}×</strong>
+        <div className="studio-scroll">
+          {tab === 'speed' && (
+            <div className="studio-section fade-slide-in" key="speed">
+              <div className="preset-grid">
+                {[
+                  { label: 'Normal', speed: 1.0, preservePitch: true, reverb: false },
+                  { label: 'Slowed', speed: 0.85, preservePitch: false, reverb: true },
+                  { label: 'Sped Up', speed: 1.2, preservePitch: false, reverb: false },
+                  { label: 'Nightcore', speed: 1.3, preservePitch: false, reverb: false },
+                ].map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    className={`chip-btn ${Math.abs(fx.speed - p.speed) < 0.02 && fx.reverb === p.reverb ? 'active' : ''}`}
+                    onClick={() =>
+                      onChangeFx({
+                        ...fx,
+                        speed: p.speed,
+                        preservePitch: p.preservePitch,
+                        reverb: p.reverb,
+                      })
+                    }
+                  >
+                    {p.label}
+                  </button>
+                ))}
               </div>
-              <input
-                type="range"
-                min={0.5}
-                max={1.6}
-                step={0.05}
-                value={fx.speed}
-                onChange={(e) => onChangeFx({ ...fx, speed: Number(e.target.value) })}
-              />
-            </div>
 
-            <label className="toggle-row">
-              <span>Preserve Pitch</span>
-              <input
-                type="checkbox"
-                checked={fx.preservePitch}
-                onChange={(e) => onChangeFx({ ...fx, preservePitch: e.target.checked })}
-              />
-            </label>
-            <label className="toggle-row">
-              <span>Hall Reverb</span>
-              <input
-                type="checkbox"
-                checked={fx.reverb}
-                onChange={(e) => onChangeFx({ ...fx, reverb: e.target.checked })}
-              />
-            </label>
-            <label className="toggle-row">
-              <span>Keep FX Across Tracks</span>
-              <input
-                type="checkbox"
-                checked={fx.keepAcrossTracks}
-                onChange={(e) => onChangeFx({ ...fx, keepAcrossTracks: e.target.checked })}
-              />
-            </label>
-          </div>
-        )}
-
-        {tab === 'eq' && (
-          <div className="studio-section">
-            <label className="toggle-row">
-              <span>Enable 10-Band Equalizer</span>
-              <input
-                type="checkbox"
-                checked={fx.eqEnabled}
-                onChange={(e) => onChangeFx({ ...fx, eqEnabled: e.target.checked })}
-              />
-            </label>
-            <div className="preset-grid">
-              {Object.keys(EQ_PRESETS).map((name) => (
-                <button
-                  key={name}
-                  type="button"
-                  className={`chip-btn ${fx.eqPreset === name && fx.eqEnabled ? 'active' : ''}`}
-                  onClick={() =>
-                    onChangeFx({
-                      ...fx,
-                      eqEnabled: true,
-                      eqPreset: name,
-                      eqBands: [...EQ_PRESETS[name]],
-                    })
-                  }
-                >
-                  {name}
-                </button>
-              ))}
-            </div>
-            <div className="eq-bars">
-              {EQ_FREQS.map((freq, idx) => (
-                <div key={freq} className="eq-col">
-                  <input
-                    type="range"
-                    min={-12}
-                    max={12}
-                    step={1}
-                    value={fx.eqBands[idx] ?? 0}
-                    onChange={(e) => {
-                      const next = [...fx.eqBands];
-                      next[idx] = Number(e.target.value);
-                      onChangeFx({ ...fx, eqEnabled: true, eqPreset: 'Custom', eqBands: next });
-                    }}
-                  />
-                  <span>{freq >= 1000 ? `${freq / 1000}k` : freq}</span>
+              <div className="slider-card">
+                <div className="slider-head">
+                  <span>Playback Speed</span>
+                  <strong className="accent-val">{fx.speed.toFixed(2)}×</strong>
                 </div>
-              ))}
-            </div>
-          </div>
-        )}
+                <input
+                  className="loom-slider"
+                  type="range"
+                  min={0.5}
+                  max={1.6}
+                  step={0.05}
+                  value={fx.speed}
+                  onChange={(e) => onChangeFx({ ...fx, speed: Number(e.target.value) })}
+                />
+              </div>
 
-        {tab === 'sleeper' && (
-          <div className="studio-section">
-            <div className="sleeper-banner">
-              <Moon size={20} />
-              <div>
-                <strong>
-                  {sleepEndOfTrack
-                    ? 'Stopping at end of track'
-                    : sleepRemainingSec !== null
-                      ? `Stopping in ${fmtTimer(sleepRemainingSec)}`
-                      : 'Sleep Timer Off'}
-                </strong>
-                <span>Gentle 5-second fade-out before pausing.</span>
+              <div className="toggle-group">
+                <LoomSwitch
+                  label="Preserve Pitch"
+                  checked={fx.preservePitch}
+                  onChange={(v) => onChangeFx({ ...fx, preservePitch: v })}
+                />
+                <LoomSwitch
+                  label="Hall Reverb"
+                  checked={fx.reverb}
+                  onChange={(v) => onChangeFx({ ...fx, reverb: v })}
+                />
+                <LoomSwitch
+                  label="Keep FX Across Tracks"
+                  checked={fx.keepAcrossTracks}
+                  onChange={(v) => onChangeFx({ ...fx, keepAcrossTracks: v })}
+                />
               </div>
             </div>
-            <div className="preset-grid">
-              {[10, 15, 30, 45, 60, 90].map((min) => (
-                <button
-                  key={min}
-                  type="button"
-                  className="chip-btn"
-                  onClick={() => onSetSleepMinutes(min)}
-                >
-                  {min} min
-                </button>
-              ))}
+          )}
+
+          {tab === 'eq' && (
+            <div className="studio-section fade-slide-in" key="eq">
+              <div className="toggle-group">
+                <LoomSwitch
+                  label="Enable 10-Band Equalizer"
+                  checked={fx.eqEnabled}
+                  onChange={(v) => onChangeFx({ ...fx, eqEnabled: v })}
+                />
+              </div>
+              <div className="preset-grid">
+                {Object.keys(EQ_PRESETS).map((name) => (
+                  <button
+                    key={name}
+                    type="button"
+                    className={`chip-btn ${fx.eqPreset === name && fx.eqEnabled ? 'active' : ''}`}
+                    onClick={() =>
+                      onChangeFx({
+                        ...fx,
+                        eqEnabled: true,
+                        eqPreset: name,
+                        eqBands: [...EQ_PRESETS[name]],
+                      })
+                    }
+                  >
+                    {name}
+                  </button>
+                ))}
+              </div>
+              <div className="eq-bars">
+                {EQ_FREQS.map((freq, idx) => (
+                  <div key={freq} className="eq-col">
+                    <span className="eq-db">{fx.eqBands[idx] > 0 ? `+${fx.eqBands[idx]}` : fx.eqBands[idx]}</span>
+                    <input
+                      className="eq-slider"
+                      type="range"
+                      min={-12}
+                      max={12}
+                      step={1}
+                      value={fx.eqBands[idx] ?? 0}
+                      onChange={(e) => {
+                        const next = [...fx.eqBands];
+                        next[idx] = Number(e.target.value);
+                        onChangeFx({ ...fx, eqEnabled: true, eqPreset: 'Custom', eqBands: next });
+                      }}
+                    />
+                    <span className="eq-freq">{freq >= 1000 ? `${freq / 1000}k` : freq}</span>
+                  </div>
+                ))}
+              </div>
             </div>
-            <button
-              type="button"
-              className={`secondary-btn full ${sleepEndOfTrack ? 'active-outline' : ''}`}
-              onClick={onToggleSleepEndOfTrack}
-            >
-              End of Current Track
-            </button>
-            {(sleepRemainingSec !== null || sleepEndOfTrack) && (
+          )}
+
+          {tab === 'sleeper' && (
+            <div className="studio-section fade-slide-in" key="sleeper">
+              <div className={`sleeper-banner ${sleepRemainingSec !== null || sleepEndOfTrack ? 'active' : ''}`}>
+                <div className="sleeper-icon-badge">
+                  <Moon size={19} />
+                </div>
+                <div>
+                  <strong>
+                    {sleepEndOfTrack
+                      ? 'Stopping at end of track'
+                      : sleepRemainingSec !== null
+                        ? `Stopping in ${fmtTimer(sleepRemainingSec)}`
+                        : 'Sleep Timer Off'}
+                  </strong>
+                  <span>Gentle 5-second fade-out before pausing.</span>
+                </div>
+              </div>
+              <div className="preset-grid cols-3">
+                {[10, 15, 30, 45, 60, 90].map((min) => (
+                  <button
+                    key={min}
+                    type="button"
+                    className="chip-btn"
+                    onClick={() => onSetSleepMinutes(min)}
+                  >
+                    {min} min
+                  </button>
+                ))}
+              </div>
               <button
                 type="button"
-                className="danger-btn full"
-                onClick={() => onSetSleepMinutes(null)}
+                className={`secondary-btn full ${sleepEndOfTrack ? 'active-outline' : ''}`}
+                onClick={onToggleSleepEndOfTrack}
               >
-                Cancel Sleep Timer
+                End of Current Track
               </button>
-            )}
-          </div>
-        )}
+              {(sleepRemainingSec !== null || sleepEndOfTrack) && (
+                <button
+                  type="button"
+                  className="danger-btn full"
+                  onClick={() => onSetSleepMinutes(null)}
+                >
+                  Cancel Sleep Timer
+                </button>
+              )}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -338,11 +418,14 @@ export const ConnectSheet: React.FC<{
           className={`device-row ${remoteTargetId === null ? 'active' : ''}`}
           onClick={() => { onSelectDevice(myDeviceId); onClose(); }}
         >
-          <Smartphone size={20} />
+          <div className="device-icon-box">
+            <Smartphone size={19} />
+          </div>
           <div className="device-meta">
-            <strong>This iPhone</strong>
+            <strong>This Device</strong>
             <span>{remoteTargetId === null ? 'Playing here' : 'Switch playback here'}</span>
           </div>
+          {remoteTargetId === null && <Check size={18} color="var(--accent)" />}
         </button>
         {devices
           .filter((d) => d.deviceId !== myDeviceId)
@@ -353,13 +436,16 @@ export const ConnectSheet: React.FC<{
               className={`device-row ${remoteTargetId === d.deviceId ? 'active' : ''}`}
               onClick={() => { onSelectDevice(d.deviceId); onClose(); }}
             >
-              {d.deviceType === 'desktop' ? <Laptop2 size={20} /> : <Smartphone size={20} />}
+              <div className="device-icon-box">
+                {d.deviceType === 'desktop' ? <Laptop2 size={19} /> : <Smartphone size={19} />}
+              </div>
               <div className="device-meta">
                 <strong>{d.deviceName}</strong>
                 <span>
                   {remoteTargetId === d.deviceId ? 'Controlling remotely' : 'Stream on this device'}
                 </span>
               </div>
+              {remoteTargetId === d.deviceId && <Check size={18} color="var(--accent)" />}
             </button>
           ))}
         {devices.filter((d) => d.deviceId !== myDeviceId).length === 0 && (
@@ -384,7 +470,7 @@ export const QueueSheet: React.FC<{
       <div className="sheet-handle" />
       <div className="sheet-title-row">
         <h3>Up Next ({queue.length})</h3>
-        <button type="button" className="icon-btn" onClick={onClose}>
+        <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
           <X size={20} />
         </button>
       </div>
@@ -400,16 +486,17 @@ export const QueueSheet: React.FC<{
               ) : (
                 <div className="cover-fallback tiny">♪</div>
               )}
-              <div>
+              <div className="track-text">
                 <div className="track-title">{t.title}</div>
                 <div className="track-artist">{t.artists.join(', ')}</div>
               </div>
             </button>
-            <button type="button" className="icon-btn" onClick={() => onRemoveAt(i)}>
+            <button type="button" className="icon-btn" onClick={() => onRemoveAt(i)} aria-label="Remove">
               <X size={16} />
             </button>
           </div>
         ))}
+        {queue.length === 0 && <div className="empty-hint">Your queue is empty.</div>}
       </div>
     </div>
   </div>
@@ -425,7 +512,7 @@ export const PlaylistPickerSheet: React.FC<{
       <div className="sheet-handle" />
       <div className="sheet-title-row">
         <h3>Add to Playlist</h3>
-        <button type="button" className="icon-btn" onClick={onClose}>
+        <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
           <X size={20} />
         </button>
       </div>
