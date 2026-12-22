@@ -1,11 +1,16 @@
-import { DEFAULT_API_URL, resolveTrackYouTubeId } from './api';
+import { DEFAULT_API_URL, resolveTrackStreamJson } from './api';
 import type { ApiTrack } from './types';
 
-export type ClientAudioSource =
-  | { kind: 'html5'; url: string; corsFriendly: boolean }
-  | { kind: 'youtube'; videoId: string };
+// Optional Cloudflare Edge Audio Worker URL (free tier: 100k req/day, 0 load on Loom API server, 0 ads, full background playback!)
+const AUDIO_WORKER_URL = (
+  (import.meta.env.VITE_AUDIO_WORKER_URL as string | undefined) || ''
+).replace(/\/+$/, '');
 
-const ytIdCache = new Map<string, string>();
+export interface ClientAudioSource {
+  kind: 'html5';
+  url: string;
+  corsFriendly: boolean;
+}
 
 async function headOverrideUrl(track: ApiTrack, token: string): Promise<string | null> {
   const params = new URLSearchParams({
@@ -28,33 +33,41 @@ async function headOverrideUrl(track: ApiTrack, token: string): Promise<string |
 }
 
 /**
- * 100% client-side playback resolution (ZERO external audio bandwidth on the Loom server):
- * - Tier 0: Custom MP3 override (if admin uploaded one) -> HTML5 <audio>
- * - Tier 1: Official YouTube IFrame Player API -> plays directly from YouTube's global CDN in browser!
+ * Pure ad-free HTML5 <audio> resolution (NO YouTube IFrame -> ZERO ads + 100% background playback + Lock Screen controls!):
+ * - Tier 0: Custom MP3 override uploaded via Report Wrong Audio
+ * - Tier 1: Cloudflare Edge Audio Worker (if VITE_AUDIO_WORKER_URL is configured — 0 load on Loom server, CORS-open for EQ/Reverb!)
+ * - Tier 2: Direct CDN stream URL from lightweight JSON `/tracks/:id/resolve` (0 audio bytes through Loom server!)
  */
 export async function resolveClientAudioSource(
   track: ApiTrack,
-  token: string
+  token: string,
+  quality: 'low' | 'medium' | 'high' = 'high'
 ): Promise<ClientAudioSource> {
   const overrideUrl = await headOverrideUrl(track, token);
   if (overrideUrl) {
     return { kind: 'html5', url: overrideUrl, corsFriendly: true };
   }
 
-  if (track.id.startsWith('yt:') && track.id.length === 14) {
-    return { kind: 'youtube', videoId: track.id.slice(3) };
+  if (AUDIO_WORKER_URL) {
+    const params = new URLSearchParams({
+      title: track.title,
+      artist: track.artists[0] ?? '',
+      durationMs: String(track.durationMs || 0),
+    });
+    if (track.id.startsWith('yt:') && track.id.length === 14) {
+      params.set('videoId', track.id.slice(3));
+    }
+    return {
+      kind: 'html5',
+      url: `${AUDIO_WORKER_URL}/audio?${params.toString()}`,
+      corsFriendly: true,
+    };
   }
 
-  const cached = ytIdCache.get(track.id);
-  if (cached) {
-    return { kind: 'youtube', videoId: cached };
+  const directUrl = await resolveTrackStreamJson(token, track.id, quality);
+  if (directUrl) {
+    return { kind: 'html5', url: directUrl, corsFriendly: false };
   }
 
-  const videoId = await resolveTrackYouTubeId(token, track);
-  if (videoId) {
-    ytIdCache.set(track.id, videoId);
-    return { kind: 'youtube', videoId };
-  }
-
-  throw new Error('Could not find a playable YouTube match for this track.');
+  throw new Error('Could not resolve ad-free audio stream.');
 }

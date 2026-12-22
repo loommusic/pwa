@@ -27,42 +27,6 @@ export const DEFAULT_FX: StudioFxState = {
   keepAcrossTracks: false,
 };
 
-interface YTPlayer {
-  loadVideoById(arg: { videoId: string; startSeconds?: number }): void;
-  playVideo(): void;
-  pauseVideo(): void;
-  stopVideo(): void;
-  seekTo(seconds: number, allowSeekAhead: boolean): void;
-  setVolume(vol: number): void;
-  setPlaybackRate(rate: number): void;
-  getCurrentTime(): number;
-  getDuration(): number;
-  getPlayerState(): number;
-}
-
-declare global {
-  interface Window {
-    YT?: {
-      Player: new (
-        el: HTMLElement | string,
-        opts: {
-          height: string | number;
-          width: string | number;
-          videoId?: string;
-          playerVars?: Record<string, number | string>;
-          events?: {
-            onReady?: () => void;
-            onStateChange?: (e: { data: number }) => void;
-            onError?: (e: { data: number }) => void;
-          };
-        }
-      ) => YTPlayer;
-      PlayerState: { ENDED: 0; PLAYING: 1; PAUSED: 2; BUFFERING: 3 };
-    };
-    onYouTubeIframeAPIReady?: () => void;
-  }
-}
-
 export interface EngineCallbacks {
   onPlay: () => void;
   onPause: () => void;
@@ -72,32 +36,15 @@ export interface EngineCallbacks {
   onError: (msg: string) => void;
 }
 
-let ytApiPromise: Promise<void> | null = null;
-function loadYouTubeIframeApi(): Promise<void> {
-  if (window.YT?.Player) return Promise.resolve();
-  if (ytApiPromise) return ytApiPromise;
-  ytApiPromise = new Promise((resolve) => {
-    const prev = window.onYouTubeIframeAPIReady;
-    window.onYouTubeIframeAPIReady = () => {
-      prev?.();
-      resolve();
-    };
-    const tag = document.createElement('script');
-    tag.src = 'https://www.youtube.com/iframe_api';
-    document.head.appendChild(tag);
-  });
-  return ytApiPromise;
-}
-
+/**
+ * Pure HTML5 <audio> + Web Audio DSP engine:
+ * - ZERO ads (no YouTube IFrame!)
+ * - 100% background playback + iOS / Android Lock Screen controls via MediaSession
+ * - Full Speed/Pitch, 10-band EQ, Hall Reverb & Sleeper fade-out
+ */
 export class LoomIosAudioEngine {
   readonly audio: HTMLAudioElement;
-  private mode: 'html5' | 'youtube' = 'youtube';
-  private ytPlayer: YTPlayer | null = null;
-  private ytReady = false;
-  private pendingYtLoad: { videoId: string; startSec: number; fx: StudioFxState } | null = null;
-  private ytPollId: number | null = null;
   private callbacks: EngineCallbacks | null = null;
-
   private ctx: AudioContext | null = null;
   private filters: BiquadFilterNode[] = [];
   private dryGain: GainNode | null = null;
@@ -111,115 +58,39 @@ export class LoomIosAudioEngine {
     this.audio.setAttribute('playsinline', 'true');
     this.audio.setAttribute('webkit-playsinline', 'true');
 
-    // Bind HTML5 events
     this.audio.addEventListener('play', () => {
-      if (this.mode === 'html5') this.callbacks?.onPlay();
+      if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
+      this.callbacks?.onPlay();
     });
     this.audio.addEventListener('pause', () => {
-      if (this.mode === 'html5') this.callbacks?.onPause();
+      if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
+      this.callbacks?.onPause();
     });
-    this.audio.addEventListener('waiting', () => {
-      if (this.mode === 'html5') this.callbacks?.onBuffering();
-    });
+    this.audio.addEventListener('waiting', () => this.callbacks?.onBuffering());
     this.audio.addEventListener('timeupdate', () => {
-      if (this.mode === 'html5') {
-        const dur = Number.isFinite(this.audio.duration) ? Math.floor(this.audio.duration * 1000) : 0;
-        this.callbacks?.onTime(Math.floor(this.audio.currentTime * 1000), dur);
+      const dur = Number.isFinite(this.audio.duration) ? Math.floor(this.audio.duration * 1000) : 0;
+      const pos = Math.floor(this.audio.currentTime * 1000);
+      this.callbacks?.onTime(pos, dur);
+      if ('mediaSession' in navigator && 'setPositionState' in navigator.mediaSession && dur > 0) {
+        try {
+          navigator.mediaSession.setPositionState({
+            duration: dur / 1000,
+            playbackRate: this.audio.playbackRate || 1,
+            position: Math.min(pos / 1000, dur / 1000),
+          });
+        } catch {
+          // ignore
+        }
       }
     });
-    this.audio.addEventListener('ended', () => {
-      if (this.mode === 'html5') this.callbacks?.onEnded();
-    });
-    this.audio.addEventListener('error', () => {
-      if (this.mode === 'html5') this.callbacks?.onError('Audio playback error');
-    });
-
-    // Pre-initialize hidden 1x1 YouTube IFrame player for instant playback
-    this.initYouTubePlayer();
+    this.audio.addEventListener('ended', () => this.callbacks?.onEnded());
+    this.audio.addEventListener('error', () =>
+      this.callbacks?.onError('Could not play audio stream')
+    );
   }
 
   setCallbacks(cb: EngineCallbacks): void {
     this.callbacks = cb;
-  }
-
-  private initYouTubePlayer(): void {
-    loadYouTubeIframeApi().then(() => {
-      if (this.ytPlayer || !window.YT?.Player) return;
-      let host = document.getElementById('loom-yt-host');
-      if (!host) {
-        host = document.createElement('div');
-        host.id = 'loom-yt-host';
-        host.style.cssText =
-          'position:fixed;width:1px;height:1px;opacity:0.001;pointer-events:none;bottom:0;right:0;overflow:hidden;';
-        document.body.appendChild(host);
-      }
-      this.ytPlayer = new window.YT.Player(host, {
-        height: 1,
-        width: 1,
-        playerVars: {
-          autoplay: 1,
-          controls: 0,
-          disablekb: 1,
-          fs: 0,
-          iv_load_policy: 3,
-          modestbranding: 1,
-          playsinline: 1,
-          rel: 0,
-        },
-        events: {
-          onReady: () => {
-            this.ytReady = true;
-            if (this.pendingYtLoad) {
-              const p = this.pendingYtLoad;
-              this.pendingYtLoad = null;
-              this.ytPlayer?.loadVideoById({ videoId: p.videoId, startSeconds: p.startSec });
-              this.applyFx(p.fx);
-            }
-          },
-          onStateChange: (e) => {
-            if (this.mode !== 'youtube') return;
-            if (e.data === 1) {
-              this.callbacks?.onPlay();
-              this.startYtPolling();
-            } else if (e.data === 2) {
-              this.callbacks?.onPause();
-              this.stopYtPolling();
-            } else if (e.data === 3) {
-              this.callbacks?.onBuffering();
-            } else if (e.data === 0) {
-              this.stopYtPolling();
-              this.callbacks?.onEnded();
-            }
-          },
-          onError: () => {
-            if (this.mode === 'youtube') {
-              this.callbacks?.onError('YouTube could not play this track');
-            }
-          },
-        },
-      });
-    });
-  }
-
-  private startYtPolling(): void {
-    if (this.ytPollId !== null) return;
-    this.ytPollId = window.setInterval(() => {
-      if (this.mode !== 'youtube' || !this.ytPlayer || !this.ytReady) return;
-      try {
-        const pos = Math.floor((this.ytPlayer.getCurrentTime() || 0) * 1000);
-        const dur = Math.floor((this.ytPlayer.getDuration() || 0) * 1000);
-        this.callbacks?.onTime(pos, dur);
-      } catch {
-        // ignore
-      }
-    }, 180);
-  }
-
-  private stopYtPolling(): void {
-    if (this.ytPollId !== null) {
-      window.clearInterval(this.ytPollId);
-      this.ytPollId = null;
-    }
   }
 
   private ensureDsp(): void {
@@ -280,82 +151,53 @@ export class LoomIosAudioEngine {
       this.masterGain = masterGain;
       this.dspReady = true;
     } catch {
-      // Fallback to native audio
+      // Fallback gracefully to native HTMLAudioElement
     }
   }
 
   loadSource(source: ClientAudioSource, track: ApiTrack, fx: StudioFxState, startMs = 0): void {
     this.updateMediaSession(track);
-    if (source.kind === 'html5') {
-      this.stopYtPolling();
-      try { this.ytPlayer?.pauseVideo(); } catch { /* ignore */ }
-      this.mode = 'html5';
-      if (source.corsFriendly) {
-        this.audio.crossOrigin = 'anonymous';
-        this.ensureDsp();
-      } else {
-        this.audio.removeAttribute('crossorigin');
-      }
-      this.audio.src = source.url;
-      this.applyFx(fx);
-      this.audio.load();
-      if (startMs > 1200) {
-        const onMeta = () => {
-          this.audio.removeEventListener('loadedmetadata', onMeta);
-          try { this.audio.currentTime = startMs / 1000; } catch { /* ignore */ }
-        };
-        this.audio.addEventListener('loadedmetadata', onMeta);
-      }
-      this.audio.play().catch(() => undefined);
+    if (source.corsFriendly) {
+      this.audio.crossOrigin = 'anonymous';
+      this.ensureDsp();
     } else {
-      this.audio.pause();
-      this.mode = 'youtube';
-      const startSec = startMs > 1200 ? Math.floor(startMs / 1000) : 0;
-      if (this.ytPlayer && this.ytReady) {
-        this.ytPlayer.loadVideoById({ videoId: source.videoId, startSeconds: startSec });
-        this.ytPlayer.playVideo();
-        this.applyFx(fx);
-      } else {
-        this.pendingYtLoad = { videoId: source.videoId, startSec, fx };
-        this.initYouTubePlayer();
-      }
+      this.audio.removeAttribute('crossorigin');
     }
+    this.audio.src = source.url;
+    this.applyFx(fx);
+    this.audio.load();
+    if (startMs > 1200) {
+      const onMeta = () => {
+        this.audio.removeEventListener('loadedmetadata', onMeta);
+        try {
+          this.audio.currentTime = startMs / 1000;
+        } catch {
+          // ignore
+        }
+      };
+      this.audio.addEventListener('loadedmetadata', onMeta);
+    }
+    this.audio.play().catch(() => undefined);
   }
 
   play(): void {
-    if (this.mode === 'html5') {
-      this.audio.play().catch(() => undefined);
-    } else if (this.ytPlayer && this.ytReady) {
-      this.ytPlayer.playVideo();
-    }
+    if (this.ctx?.state === 'suspended') this.ctx.resume().catch(() => undefined);
+    this.audio.play().catch(() => undefined);
   }
 
   pause(): void {
-    if (this.mode === 'html5') {
-      this.audio.pause();
-    } else if (this.ytPlayer && this.ytReady) {
-      this.ytPlayer.pauseVideo();
-    }
+    this.audio.pause();
   }
 
   isPaused(): boolean {
-    if (this.mode === 'html5') return this.audio.paused;
-    if (this.ytPlayer && this.ytReady) {
-      try {
-        return this.ytPlayer.getPlayerState() !== 1;
-      } catch {
-        return true;
-      }
-    }
-    return true;
+    return this.audio.paused;
   }
 
   seekMs(ms: number): void {
-    const sec = Math.max(0, ms / 1000);
-    if (this.mode === 'html5') {
-      try { this.audio.currentTime = sec; } catch { /* ignore */ }
-    } else if (this.ytPlayer && this.ytReady) {
-      try { this.ytPlayer.seekTo(sec, true); } catch { /* ignore */ }
+    try {
+      this.audio.currentTime = Math.max(0, ms / 1000);
+    } catch {
+      // ignore
     }
   }
 
@@ -364,9 +206,6 @@ export class LoomIosAudioEngine {
     this.audio.volume = clamped;
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(clamped, this.ctx.currentTime, 0.05);
-    }
-    if (this.ytPlayer && this.ytReady) {
-      try { this.ytPlayer.setVolume(Math.round(clamped * 100)); } catch { /* ignore */ }
     }
   }
 
@@ -380,21 +219,11 @@ export class LoomIosAudioEngine {
     el.preservesPitch = fx.preservePitch;
     el.webkitPreservesPitch = fx.preservePitch;
 
-    if (this.ytPlayer && this.ytReady) {
-      try {
-        // Snap to YouTube's supported playback rates (0.5, 0.75, 1, 1.25, 1.5, 2)
-        const supported = [0.5, 0.75, 1, 1.25, 1.5, 2];
-        const closest = supported.reduce((a, b) => (Math.abs(b - rate) < Math.abs(a - rate) ? b : a));
-        this.ytPlayer.setPlaybackRate(closest);
-      } catch {
-        // ignore
-      }
-    }
-
     if (!this.dspReady || !this.ctx) return;
     const now = this.ctx.currentTime;
     this.filters.forEach((f, i) => {
-      f.gain.setTargetAtTime(fx.eqEnabled ? fx.eqBands[i] ?? 0 : 0, now, 0.04);
+      const gain = fx.eqEnabled ? fx.eqBands[i] ?? 0 : 0;
+      f.gain.setTargetAtTime(gain, now, 0.04);
     });
     if (this.dryGain && this.wetGain) {
       this.dryGain.gain.setTargetAtTime(fx.reverb ? 0.72 : 1.0, now, 0.06);
