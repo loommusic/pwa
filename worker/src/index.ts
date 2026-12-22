@@ -22,6 +22,66 @@ const IOS_UA =
 
 let cachedVisitor: { id: string; at: number } | null = null;
 let cachedScClientId: string | null = null;
+const resolvedStreamCache = new Map<string, { url: string; ua: string; at: number }>();
+const STREAM_CACHE_TTL_MS = 12 * 60 * 1000;
+
+async function getEdgeCachedStream(
+  origin: string,
+  key: string
+): Promise<{ url: string; ua: string } | null> {
+  const mem = resolvedStreamCache.get(key);
+  if (mem && Date.now() - mem.at < STREAM_CACHE_TTL_MS) {
+    return { url: mem.url, ua: mem.ua };
+  }
+  try {
+    const cache = (caches as unknown as { default?: Cache }).default;
+    if (!cache) return null;
+    const hit = await cache.match(new Request(`${origin}/__cache/stream/${encodeURIComponent(key)}`));
+    if (hit) {
+      const data = (await hit.json()) as { url?: string; ua?: string };
+      if (data.url && data.ua) {
+        resolvedStreamCache.set(key, { url: data.url, ua: data.ua, at: Date.now() });
+        return { url: data.url, ua: data.ua };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function putEdgeCachedStream(
+  origin: string,
+  key: string,
+  url: string,
+  ua: string
+): Promise<void> {
+  resolvedStreamCache.set(key, { url, ua, at: Date.now() });
+  try {
+    const cache = (caches as unknown as { default?: Cache }).default;
+    if (!cache) return;
+    await cache.put(
+      new Request(`${origin}/__cache/stream/${encodeURIComponent(key)}`),
+      new Response(JSON.stringify({ url, ua }), {
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=720' },
+      })
+    );
+  } catch {
+    // ignore
+  }
+}
+
+async function deleteEdgeCachedStream(origin: string, key: string): Promise<void> {
+  resolvedStreamCache.delete(key);
+  try {
+    const cache = (caches as unknown as { default?: Cache }).default;
+    if (cache) {
+      await cache.delete(new Request(`${origin}/__cache/stream/${encodeURIComponent(key)}`));
+    }
+  } catch {
+    // ignore
+  }
+}
 
 function corsHeaders(extra: Record<string, string> = {}): Record<string, string> {
   return {
@@ -45,6 +105,15 @@ function normTitle(s: string): string {
     .split('(')[0]
     .split('[')[0]
     .split(/\s+-\s+/)[0]
+    .replace(/['’`]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normFull(s: string): string {
+  return fold(s)
+    .replace(/['’`]/g, '')
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -73,7 +142,7 @@ function scoreCandidate(
   const tn = normTitle(targetTitle);
   const an = normTitle(targetArtist);
   const ctn = normTitle(candTitle);
-  const all = fold(allText);
+  const all = normFull(allText);
   const tLow = fold(targetTitle);
   let score = base;
 
@@ -411,6 +480,7 @@ async function resolveAndFetchStream(
       if (debug) {
         return { url: fmts[0].url };
       }
+      resolvedStreamCache.set(videoId, { url: fmts[0].url, ua: c.ua, at: Date.now() });
 
       const outHeaders: Record<string, string> = {
         'Content-Type': upstream.headers.get('Content-Type') || 'audio/mp4',
@@ -605,7 +675,11 @@ async function resolveSoundCloudStream(
 }
 
 export default {
-  async fetch(request: Request): Promise<Response> {
+  async fetch(
+    request: Request,
+    _env: unknown,
+    ctx: { waitUntil: (p: Promise<unknown>) => void }
+  ): Promise<Response> {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: corsHeaders() });
     }
@@ -626,10 +700,50 @@ export default {
     const debugLog: string[] = [];
     const vid = url.searchParams.get('videoId') || '';
 
-    const vids = vid.length === 11 ? [vid] : await findVideoIds(title, artist, durMs);
+    const reqRange = request.headers.get('Range');
+    const cacheKey = vid.length === 11 ? vid : `${normTitle(title)}|${normTitle(artist)}`;
+
+    // Fast-path: reuse cached resolved googlevideo URL so Range #2, #3 & seeks NEVER hit YouTube player again!
+    if (!debug) {
+      const cached = await getEdgeCachedStream(url.origin, cacheKey);
+      if (cached) {
+        try {
+          const upstream = await fetch(cached.url, {
+            headers: { 'User-Agent': cached.ua, Range: reqRange || 'bytes=0-' },
+          });
+          if (upstream.ok || upstream.status === 206) {
+            const outHeaders: Record<string, string> = {
+              'Content-Type': upstream.headers.get('Content-Type') || 'audio/mp4',
+              'Accept-Ranges': 'bytes',
+              'Cache-Control': 'public, max-age=3600',
+              'X-Loom-Cache': 'HIT',
+            };
+            const cl = upstream.headers.get('Content-Length');
+            if (cl) outHeaders['Content-Length'] = cl;
+            const cr = upstream.headers.get('Content-Range');
+            if (cr) outHeaders['Content-Range'] = cr;
+            return new Response(upstream.body, {
+              status: upstream.status,
+              headers: corsHeaders(outHeaders),
+            });
+          }
+          ctx.waitUntil(deleteEdgeCachedStream(url.origin, cacheKey));
+        } catch {
+          ctx.waitUntil(deleteEdgeCachedStream(url.origin, cacheKey));
+        }
+      }
+    }
+
+    let vids = vid.length === 11 ? [vid] : await findVideoIds(title, artist, durMs);
+    if (vid.length === 11 && title) {
+      // Also append search candidates in case the stored videoId is region/premium blocked
+      const extra = await findVideoIds(title, artist, durMs);
+      for (const e of extra) {
+        if (!vids.includes(e)) vids.push(e);
+      }
+    }
     debugLog.push(`vids=${JSON.stringify(vids)}`);
 
-    const reqRange = request.headers.get('Range');
     for (const candidate of vids) {
       const hit = await resolveAndFetchStream(candidate, reqRange, debug, debugLog);
       if (!hit) continue;
@@ -638,7 +752,11 @@ export default {
           headers: corsHeaders({ 'Content-Type': 'application/json' }),
         });
       }
-      if (hit.response) return hit.response;
+      if (hit.response) {
+        const mem = resolvedStreamCache.get(candidate);
+        if (mem) ctx.waitUntil(putEdgeCachedStream(url.origin, cacheKey, mem.url, mem.ua));
+        return hit.response;
+      }
     }
 
     // Fallback: SoundCloud direct redirect (0 bandwidth on Worker too!)

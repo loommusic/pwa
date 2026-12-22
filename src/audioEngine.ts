@@ -90,22 +90,29 @@ export class LoomIosAudioEngine {
     });
     this.audio.addEventListener('ended', () => this.callbacks?.onEnded());
     this.audio.addEventListener('error', () => {
-      // If Android Chrome / Chromium received a SoundCloud HLS (.m3u8) redirect that <audio> can't play natively,
-      // seamlessly hand off to hls.js on the exact same <audio> element!
-      if (this.currentUrl && !this.triedHls && Hls.isSupported()) {
-        this.triedHls = true;
-        this.tryAttachHls(this.currentUrl);
+      if (!this.currentUrl) {
+        this.callbacks?.onError('Could not play audio stream');
         return;
       }
-      // Auto-retry up to 2 times on Worker URLs in case a Cloudflare PoP hit YouTube bot-check
-      if (this.currentUrl && this.retryCount < 2) {
+      // First retry up to 3 times on Worker URLs (each retry hits a fresh Cloudflare egress IP if one got YT bot-check)
+      if (this.retryCount < 3) {
         this.retryCount += 1;
-        this.triedHls = false;
-        this.destroyHls();
         const sep = this.currentUrl.includes('?') ? '&' : '?';
-        this.audio.src = `${this.currentUrl}${sep}_r=${this.retryCount}_${Date.now()}`;
-        this.audio.load();
-        this.audio.play().catch(() => undefined);
+        const nextUrl = `${this.currentUrl}${sep}_r=${this.retryCount}_${Date.now()}`;
+        window.setTimeout(() => {
+          if (this.currentUrl && !this.hls) {
+            this.audio.src = nextUrl;
+            this.audio.load();
+            this.audio.play().catch(() => undefined);
+          }
+        }, 220 * this.retryCount);
+        return;
+      }
+      // If native <audio> still failed (e.g. Android Chrome received a SoundCloud HLS .m3u8 redirect),
+      // seamlessly hand off to hls.js on the exact same <audio> element!
+      if (!this.triedHls && Hls.isSupported()) {
+        this.triedHls = true;
+        this.tryAttachHls(this.currentUrl);
         return;
       }
       this.callbacks?.onError('Could not play audio stream');
