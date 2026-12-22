@@ -1,0 +1,1411 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  BarChart3,
+  Download,
+  Heart,
+  Home,
+  Laptop2,
+  Library,
+  LogOut,
+  Moon,
+  MoreHorizontal,
+  Pause,
+  Play,
+  Plus,
+  Search,
+  Settings,
+  Shuffle,
+  Sun,
+} from 'lucide-react';
+import * as api from './api';
+import { DEFAULT_FX, LoomIosAudioEngine } from './audioEngine';
+import { resolveClientAudioUrl } from './audioResolver';
+import { AuthScreen } from './components/AuthScreen';
+import { NowPlayingOverlay } from './components/NowPlayingOverlay';
+import { PlatformGate } from './components/PlatformGate';
+import {
+  ConnectSheet,
+  PlaylistPickerSheet,
+  QueueSheet,
+  StudioToolsSheet,
+  TrackActionSheet,
+} from './components/Sheets';
+import { detectPlatform } from './platform';
+import {
+  ACCENT_PRESETS,
+  type ApiConnectDevice,
+  type ApiLyrics,
+  type ApiPlaylist,
+  type ApiPlaylistItem,
+  type ApiTrack,
+  type ApiWrapped,
+  type StudioFxState,
+  type TabKey,
+  type UserProfile,
+} from './types';
+
+const STORAGE_TOKEN = 'loom_pwa_token';
+const STORAGE_DARK = 'loom_pwa_dark';
+const STORAGE_ACCENT = 'loom_pwa_accent';
+const STORAGE_DEVICE_ID = 'loom_pwa_device_id';
+const STORAGE_SEARCHES = 'loom_pwa_recent_searches';
+
+function getOrCreateDeviceId(): string {
+  const existing = localStorage.getItem(STORAGE_DEVICE_ID);
+  if (existing) return existing;
+  const id = `ios-${Math.random().toString(36).slice(2, 10)}-${Date.now().toString(36)}`;
+  localStorage.setItem(STORAGE_DEVICE_ID, id);
+  return id;
+}
+
+const GENRES = ['Rap', 'Pop', 'Electronic', 'R&B', 'Rock', 'Afrobeats', 'Jazz', 'Indie'];
+
+export const App: React.FC = () => {
+  const platform = useMemo(() => detectPlatform(), []);
+
+  // Theme state (applies to PlatformGate as well)
+  const [darkMode, setDarkMode] = useState<boolean>(
+    () => localStorage.getItem(STORAGE_DARK) === '1'
+  );
+  const [accentHex, setAccentHex] = useState<string>(
+    () => localStorage.getItem(STORAGE_ACCENT) || ACCENT_PRESETS[0].hex
+  );
+
+  useEffect(() => {
+    const preset = ACCENT_PRESETS.find((p) => p.hex === accentHex) ?? ACCENT_PRESETS[0];
+    const root = document.documentElement;
+    root.dataset.theme = darkMode ? 'dark' : 'light';
+    root.style.setProperty('--accent', preset.hex);
+    root.style.setProperty('--accent-hover', preset.hover);
+    root.style.setProperty('--accent-soft', preset.soft);
+    const meta = document.getElementById('meta-theme-color');
+    if (meta) meta.setAttribute('content', darkMode ? '#0b0b0e' : '#ffffff');
+    localStorage.setItem(STORAGE_DARK, darkMode ? '1' : '0');
+    localStorage.setItem(STORAGE_ACCENT, preset.hex);
+  }, [darkMode, accentHex]);
+
+  // STRICT PLATFORM GATE: Only iOS Standalone PWA runs the web app!
+  if (platform.mode !== 'ios-standalone') {
+    return <PlatformGate platform={platform} />;
+  }
+
+  return (
+    <LoomIosApp
+      darkMode={darkMode}
+      setDarkMode={setDarkMode}
+      accentHex={accentHex}
+      setAccentHex={setAccentHex}
+    />
+  );
+};
+
+const LoomIosApp: React.FC<{
+  darkMode: boolean;
+  setDarkMode: (v: boolean) => void;
+  accentHex: string;
+  setAccentHex: (hex: string) => void;
+}> = ({ darkMode, setDarkMode, accentHex, setAccentHex }) => {
+  const engineRef = useRef<LoomIosAudioEngine | null>(null);
+  if (!engineRef.current) engineRef.current = new LoomIosAudioEngine();
+  const engine = engineRef.current;
+
+  const myDeviceId = useMemo(() => getOrCreateDeviceId(), []);
+  const wsRef = useRef<WebSocket | null>(null);
+
+  // Session & Hydration
+  const [token, setToken] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const urlTok = params.get('token');
+    if (urlTok) {
+      localStorage.setItem(STORAGE_TOKEN, urlTok);
+      window.history.replaceState({}, '', '/');
+      return urlTok;
+    }
+    return localStorage.getItem(STORAGE_TOKEN);
+  });
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [booting, setBooting] = useState<boolean>(Boolean(token));
+
+  // Navigation & Library Data
+  const [tab, setTab] = useState<TabKey>('home');
+  const [libSub, setLibSub] = useState<'playlists' | 'likes' | 'recent'>('playlists');
+  const [recommendations, setRecommendations] = useState<ApiTrack[]>([]);
+  const [recentTracks, setRecentTracks] = useState<ApiTrack[]>([]);
+  const [likedTracks, setLikedTracks] = useState<ApiTrack[]>([]);
+  const [playlists, setPlaylists] = useState<ApiPlaylist[]>([]);
+  const [activePlaylist, setActivePlaylist] = useState<{
+    playlist: ApiPlaylist;
+    items: ApiPlaylistItem[];
+  } | null>(null);
+
+  // Search
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<ApiTrack[]>([]);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [recentSearches, setRecentSearches] = useState<string[]>(() => {
+    try {
+      return JSON.parse(localStorage.getItem(STORAGE_SEARCHES) || '[]');
+    } catch {
+      return [];
+    }
+  });
+
+  // Wrapped
+  const [wrappedPeriod, setWrappedPeriod] = useState<'7d' | '30d' | 'all'>('30d');
+  const [wrapped, setWrapped] = useState<ApiWrapped | null>(null);
+
+  // Playback & Lyrics
+  const [currentTrack, setCurrentTrack] = useState<ApiTrack | null>(null);
+  const [queue, setQueue] = useState<ApiTrack[]>([]);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [audioLoading, setAudioLoading] = useState(false);
+  const [positionMs, setPositionMs] = useState(0);
+  const [durationMs, setDurationMs] = useState(0);
+  const [shuffle, setShuffle] = useState(false);
+  const [repeat, setRepeat] = useState(false);
+  const [lyrics, setLyrics] = useState<ApiLyrics | null>(null);
+  const [lyricsLoading, setLyricsLoading] = useState(false);
+  const [fx, setFx] = useState<StudioFxState>(DEFAULT_FX);
+
+  // Sleeper
+  const [sleepEndAt, setSleepEndAt] = useState<number | null>(null);
+  const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
+  const [sleepEndOfTrack, setSleepEndOfTrack] = useState(false);
+
+  // Loom Connect
+  const [connectDevices, setConnectDevices] = useState<ApiConnectDevice[]>([]);
+  const [connectOnline, setConnectOnline] = useState(false);
+  const [remoteTargetId, setRemoteTargetId] = useState<string | null>(null);
+
+  // Overlays & Modals
+  const [nowPlayingOpen, setNowPlayingOpen] = useState(false);
+  const [studioOpen, setStudioOpen] = useState(false);
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [actionTarget, setActionTarget] = useState<{
+    track: ApiTrack;
+    removableItemId?: string | null;
+  } | null>(null);
+  const [playlistPickerTrack, setPlaylistPickerTrack] = useState<ApiTrack | null>(null);
+  const [newPlaylistName, setNewPlaylistName] = useState('');
+  const [importUrl, setImportUrl] = useState('');
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [displayNameDraft, setDisplayNameDraft] = useState('');
+  const [toast, setToast] = useState<{ msg: string; err?: boolean } | null>(null);
+
+  const likedIds = useMemo(() => new Set(likedTracks.map((t) => t.id)), [likedTracks]);
+
+  const showToast = useCallback((msg: string, err = false) => {
+    setToast({ msg, err });
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = window.setTimeout(() => setToast(null), 2800);
+    return () => window.clearTimeout(t);
+  }, [toast]);
+
+  // Hydrate initial data
+  const hydrate = useCallback(async (tok: string) => {
+    try {
+      const me = await api.fetchMe(tok);
+      setUser(me);
+      setDisplayNameDraft(me.displayName || me.username);
+      const [recs, hist, likes, pls, devs] = await Promise.all([
+        api.fetchRecommendations(tok).catch(() => []),
+        api.fetchHistory(tok).catch(() => []),
+        api.fetchLikedTracks(tok).catch(() => []),
+        api.fetchPlaylists(tok).catch(() => []),
+        api.fetchConnectDevices(tok).catch(() => []),
+      ]);
+      setRecommendations(recs);
+      setRecentTracks(hist);
+      setLikedTracks(likes);
+      setPlaylists(pls);
+      setConnectDevices(devs);
+    } catch {
+      localStorage.removeItem(STORAGE_TOKEN);
+      setToken(null);
+      setUser(null);
+    } finally {
+      setBooting(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (token) hydrate(token);
+    else setBooting(false);
+  }, [token, hydrate]);
+
+  // Wrapped loader
+  useEffect(() => {
+    if (tab === 'wrapped' && token) {
+      api.fetchWrapped(token, wrappedPeriod).then(setWrapped).catch(() => undefined);
+    }
+  }, [tab, wrappedPeriod, token]);
+
+  // Broadcast playback state over Loom Connect
+  const broadcastConnect = useCallback(
+    (overrides?: Partial<{ isPlaying: boolean; positionMs: number; track: ApiTrack | null }>) => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN || remoteTargetId) return;
+      const tr = overrides?.track !== undefined ? overrides.track : currentTrack;
+      if (!tr) return;
+      ws.send(
+        JSON.stringify({
+          type: 'state_sync',
+          state: {
+            track: tr,
+            isPlaying: overrides?.isPlaying ?? isPlaying,
+            positionMs: overrides?.positionMs ?? positionMs,
+            durationMs: durationMs || tr.durationMs,
+            shuffle,
+            repeat,
+          },
+        })
+      );
+    },
+    [currentTrack, isPlaying, positionMs, durationMs, shuffle, repeat, remoteTargetId]
+  );
+
+  // Play track locally or on remote Loom Connect target
+  const playTrackLocal = useCallback(
+    (track: ApiTrack, newQueue?: ApiTrack[], startMs = 0) => {
+      if (!token) return;
+      let nextFx = fx;
+      if (!fx.keepAcrossTracks && (fx.speed !== 1.0 || fx.reverb)) {
+        nextFx = { ...fx, speed: 1.0, preservePitch: true, reverb: false };
+        setFx(nextFx);
+      }
+      if (newQueue) setQueue(newQueue);
+      setCurrentTrack(track);
+      setAudioLoading(true);
+      setPositionMs(startMs);
+      setDurationMs(track.durationMs || 0);
+      setRecentTracks((prev) => [track, ...prev.filter((t) => t.id !== track.id)].slice(0, 30));
+
+      const quality = user?.preferences?.audioQuality || 'high';
+      const reqTrackId = track.id;
+      resolveClientAudioUrl(track, token, quality)
+        .then((resolved) => {
+          engine.loadAndPlay(resolved.url, track, nextFx, startMs, resolved.corsFriendly);
+        })
+        .catch(() => {
+          setAudioLoading(false);
+          setIsPlaying(false);
+          showToast(`Could not resolve audio for "${track.title}"`, true);
+        });
+      void reqTrackId;
+
+      setLyrics(null);
+      setLyricsLoading(true);
+      api
+        .fetchLyrics(token, track.id)
+        .then((l) => setLyrics(l))
+        .finally(() => setLyricsLoading(false));
+
+      api.recordHistory(token, track, 15000);
+      broadcastConnect({ track, isPlaying: true, positionMs: startMs });
+    },
+    [token, fx, user, engine, broadcastConnect]
+  );
+
+  const playTrack = useCallback(
+    (track: ApiTrack, newQueue?: ApiTrack[]) => {
+      if (remoteTargetId && token) {
+        const sendQueue = (newQueue ?? queue).slice(0, 25);
+        setCurrentTrack(track);
+        if (newQueue) setQueue(newQueue);
+        setIsPlaying(true);
+        setPositionMs(0);
+        setDurationMs(track.durationMs || 0);
+        const ws = wsRef.current;
+        const payload = { track, queue: sendQueue, positionMs: 0, play: true };
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'command', targetDeviceId: remoteTargetId, command: 'play_track', payload }));
+        } else {
+          api.sendConnectCommand(token, remoteTargetId, 'play_track', payload);
+        }
+        return;
+      }
+      playTrackLocal(track, newQueue);
+    },
+    [remoteTargetId, token, queue, playTrackLocal]
+  );
+
+  const playNext = useCallback(() => {
+    if (remoteTargetId && token) {
+      api.sendConnectCommand(token, remoteTargetId, 'next');
+      return;
+    }
+    if (!queue.length) return;
+    const curIdx = currentTrack ? queue.findIndex((t) => t.id === currentTrack.id) : -1;
+    const nextIdx =
+      shuffle && queue.length > 1
+        ? (curIdx + 1 + Math.floor(Math.random() * (queue.length - 1))) % queue.length
+        : (curIdx + 1) % queue.length;
+    playTrackLocal(queue[nextIdx]);
+  }, [remoteTargetId, token, queue, currentTrack, shuffle, playTrackLocal]);
+
+  const playPrev = useCallback(() => {
+    if (remoteTargetId && token) {
+      api.sendConnectCommand(token, remoteTargetId, 'prev');
+      return;
+    }
+    if (positionMs > 3500) {
+      engine.seekMs(0);
+      setPositionMs(0);
+      return;
+    }
+    if (!queue.length) return;
+    const curIdx = currentTrack ? queue.findIndex((t) => t.id === currentTrack.id) : 0;
+    const prevIdx = curIdx <= 0 ? queue.length - 1 : curIdx - 1;
+    playTrackLocal(queue[prevIdx]);
+  }, [remoteTargetId, token, positionMs, engine, queue, currentTrack, playTrackLocal]);
+
+  const togglePlay = useCallback(() => {
+    if (remoteTargetId && token) {
+      const next = !isPlaying;
+      setIsPlaying(next);
+      api.sendConnectCommand(token, remoteTargetId, next ? 'play' : 'pause');
+      return;
+    }
+    if (!currentTrack) return;
+    if (engine.audio.paused) {
+      engine.play();
+    } else {
+      engine.pause();
+    }
+  }, [remoteTargetId, token, isPlaying, currentTrack, engine]);
+
+  const seekTo = useCallback(
+    (ms: number) => {
+      setPositionMs(ms);
+      if (remoteTargetId && token) {
+        api.sendConnectCommand(token, remoteTargetId, 'seek', { positionMs: ms });
+        return;
+      }
+      engine.seekMs(ms);
+    },
+    [remoteTargetId, token, engine]
+  );
+
+  // Audio Element event bindings + MediaSession
+  useEffect(() => {
+    const a = engine.audio;
+    const onPlay = () => {
+      setIsPlaying(true);
+      setAudioLoading(false);
+    };
+    const onPause = () => setIsPlaying(false);
+    const onWaiting = () => setAudioLoading(true);
+    const onCanPlay = () => setAudioLoading(false);
+    const onTime = () => {
+      setPositionMs(Math.floor(a.currentTime * 1000));
+      if (Number.isFinite(a.duration) && a.duration > 0) {
+        setDurationMs(Math.floor(a.duration * 1000));
+      }
+    };
+    const onEnded = () => {
+      if (sleepEndOfTrack) {
+        setSleepEndOfTrack(false);
+        setIsPlaying(false);
+        engine.setVolume(1);
+        showToast('Sleep timer ended — playback paused');
+        return;
+      }
+      if (repeat && currentTrack) {
+        playTrackLocal(currentTrack);
+      } else {
+        playNext();
+      }
+    };
+    const onError = () => {
+      setAudioLoading(false);
+      setIsPlaying(false);
+      showToast('Could not play audio stream', true);
+    };
+
+    a.addEventListener('play', onPlay);
+    a.addEventListener('pause', onPause);
+    a.addEventListener('waiting', onWaiting);
+    a.addEventListener('canplay', onCanPlay);
+    a.addEventListener('timeupdate', onTime);
+    a.addEventListener('ended', onEnded);
+    a.addEventListener('error', onError);
+
+    engine.bindMediaSessionHandlers({
+      onPlay: () => engine.play(),
+      onPause: () => engine.pause(),
+      onNext: playNext,
+      onPrev: playPrev,
+      onSeek: seekTo,
+    });
+
+    return () => {
+      a.removeEventListener('play', onPlay);
+      a.removeEventListener('pause', onPause);
+      a.removeEventListener('waiting', onWaiting);
+      a.removeEventListener('canplay', onCanPlay);
+      a.removeEventListener('timeupdate', onTime);
+      a.removeEventListener('ended', onEnded);
+      a.removeEventListener('error', onError);
+    };
+  }, [engine, repeat, currentTrack, sleepEndOfTrack, playNext, playPrev, playTrackLocal, seekTo, showToast]);
+
+  // Sleeper countdown & gentle 5s fade-out
+  useEffect(() => {
+    if (!sleepEndAt) {
+      setSleepRemainingSec(null);
+      return;
+    }
+    const id = window.setInterval(() => {
+      const remMs = sleepEndAt - Date.now();
+      if (remMs <= 0) {
+        engine.pause();
+        engine.setVolume(1);
+        setSleepEndAt(null);
+        setSleepRemainingSec(null);
+        showToast('Sleep timer ended — playback paused');
+      } else {
+        setSleepRemainingSec(Math.ceil(remMs / 1000));
+        if (remMs <= 5000) {
+          engine.setVolume(Math.max(0.05, remMs / 5000));
+        }
+      }
+    }, 500);
+    return () => window.clearInterval(id);
+  }, [sleepEndAt, engine, showToast]);
+
+  // Loom Connect WebSocket
+  useEffect(() => {
+    if (!token || !user) return;
+    const ws = new WebSocket(api.getConnectWsUrl(token, myDeviceId, 'iPhone (Loom)'));
+    wsRef.current = ws;
+
+    ws.onopen = () => setConnectOnline(true);
+    ws.onclose = () => setConnectOnline(false);
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'devices' && Array.isArray(msg.devices)) {
+          setConnectDevices(msg.devices);
+        } else if (msg.type === 'state_sync' && msg.fromDeviceId === remoteTargetId && msg.state) {
+          if (msg.state.track) setCurrentTrack(msg.state.track);
+          setIsPlaying(Boolean(msg.state.isPlaying));
+          setPositionMs(Number(msg.state.positionMs) || 0);
+          if (msg.state.durationMs) setDurationMs(Number(msg.state.durationMs));
+        } else if (msg.type === 'command') {
+          if (msg.command === 'play_track' && msg.payload?.track) {
+            setRemoteTargetId(null);
+            playTrackLocal(msg.payload.track, msg.payload.queue, msg.payload.positionMs || 0);
+          } else if (msg.command === 'play') {
+            setRemoteTargetId(null);
+            engine.play();
+          } else if (msg.command === 'pause') {
+            engine.pause();
+          } else if (msg.command === 'next') {
+            playNext();
+          } else if (msg.command === 'prev') {
+            playPrev();
+          } else if (msg.command === 'seek' && typeof msg.payload?.positionMs === 'number') {
+            engine.seekMs(msg.payload.positionMs);
+          }
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    };
+
+    return () => {
+      ws.close();
+      wsRef.current = null;
+    };
+  }, [token, user, myDeviceId, remoteTargetId, engine, playTrackLocal, playNext, playPrev]);
+
+  const handleSelectConnectDevice = async (deviceId: string) => {
+    if (!token) return;
+    if (deviceId === myDeviceId) {
+      setRemoteTargetId(null);
+      await api.transferConnectPlayback(token, myDeviceId, true).catch(() => undefined);
+      if (currentTrack) playTrackLocal(currentTrack, undefined, positionMs);
+      showToast('Listening on this iPhone');
+      return;
+    }
+    engine.pause();
+    setRemoteTargetId(deviceId);
+    if (currentTrack) {
+      await api
+        .sendConnectCommand(token, deviceId, 'play_track', {
+          track: currentTrack,
+          queue: queue.slice(0, 25),
+          positionMs,
+          play: true,
+        })
+        .catch(() => undefined);
+    }
+    await api.transferConnectPlayback(token, deviceId, true).catch(() => undefined);
+    const targetName = connectDevices.find((d) => d.deviceId === deviceId)?.deviceName || 'device';
+    showToast(`Listening on ${targetName}`);
+  };
+
+  const runSearch = async (q: string) => {
+    const clean = q.trim();
+    if (!clean || !token) return;
+    setSearchQuery(clean);
+    setSearchLoading(true);
+    const nextHist = [clean, ...recentSearches.filter((s) => s.toLowerCase() !== clean.toLowerCase())].slice(0, 8);
+    setRecentSearches(nextHist);
+    localStorage.setItem(STORAGE_SEARCHES, JSON.stringify(nextHist));
+    try {
+      const tracks = await api.searchTracks(token, clean);
+      setSearchResults(tracks);
+    } catch {
+      showToast('Search failed', true);
+    } finally {
+      setSearchLoading(false);
+    }
+  };
+
+  const handleToggleLike = async (track: ApiTrack) => {
+    if (!token) return;
+    const isLiked = likedIds.has(track.id);
+    setLikedTracks((prev) => (isLiked ? prev.filter((t) => t.id !== track.id) : [track, ...prev]));
+    try {
+      await api.toggleLikeTrack(token, track.id, isLiked);
+    } catch {
+      showToast('Could not update Liked Songs', true);
+    }
+  };
+
+  const handleStartRadio = async (track: ApiTrack) => {
+    if (!token) return;
+    playTrack(track, [track]);
+    showToast(`Starting radio from "${track.title}"...`);
+    try {
+      const radio = await api.fetchTrackRadio(token, track.id);
+      if (radio.length) {
+        setQueue((prev) => [...prev, ...radio.filter((r) => !prev.some((p) => p.id === r.id))]);
+        showToast(`Radio ready • ${radio.length} tracks`);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleReportWrongAudio = async (track: ApiTrack) => {
+    if (!token) return;
+    showToast(`Reporting "${track.title}"...`);
+    try {
+      await api.reportWrongAudio(token, track);
+      showToast('Reported wrong audio — thank you!');
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Report failed', true);
+    }
+  };
+
+  const openPlaylist = async (pl: ApiPlaylist) => {
+    if (!token) return;
+    try {
+      const detail = await api.fetchPlaylistDetail(token, pl.id);
+      setActivePlaylist(detail);
+    } catch {
+      showToast('Failed to open playlist', true);
+    }
+  };
+
+  const handleCreatePlaylist = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token || !newPlaylistName.trim()) return;
+    try {
+      const pl = await api.createPlaylist(token, newPlaylistName.trim());
+      setPlaylists((prev) => [pl, ...prev]);
+      setNewPlaylistName('');
+      setShowCreateModal(false);
+      showToast(`Created "${pl.name}"`);
+    } catch {
+      showToast('Could not create playlist', true);
+    }
+  };
+
+  const handleImportPlaylist = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token || !importUrl.trim()) return;
+    try {
+      await api.importPlaylist(token, importUrl.trim());
+      setImportUrl('');
+      setShowImportModal(false);
+      showToast('Import started — refreshing library shortly');
+      window.setTimeout(() => {
+        api.fetchPlaylists(token).then(setPlaylists).catch(() => undefined);
+      }, 3000);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Import failed', true);
+    }
+  };
+
+  const handleSignOut = async () => {
+    if (token) await api.logoutRemote(token);
+    engine.pause();
+    localStorage.removeItem(STORAGE_TOKEN);
+    setToken(null);
+    setUser(null);
+    setCurrentTrack(null);
+  };
+
+  if (booting) {
+    return (
+      <div className="splash-shell">
+        <div className="gate-logo-badge">
+          <img src="./icons/loom-white.svg" alt="Loom" />
+        </div>
+        <div className="splash-spinner" />
+      </div>
+    );
+  }
+
+  if (!token || !user) {
+    return (
+      <AuthScreen
+        onSuccess={(tok, u) => {
+          localStorage.setItem(STORAGE_TOKEN, tok);
+          setToken(tok);
+          setUser(u);
+          setBooting(true);
+          hydrate(tok);
+        }}
+      />
+    );
+  }
+
+  const greeting = (() => {
+    const h = new Date().getHours();
+    if (h < 12) return 'Good morning';
+    if (h < 18) return 'Good afternoon';
+    return 'Good evening';
+  })();
+
+  const remoteDeviceName = remoteTargetId
+    ? connectDevices.find((d) => d.deviceId === remoteTargetId)?.deviceName || 'Remote device'
+    : null;
+
+  const renderTrackRow = (
+    track: ApiTrack,
+    list: ApiTrack[],
+    removableItemId?: string | null
+  ) => (
+    <div key={removableItemId || track.id} className={`track-row ${currentTrack?.id === track.id ? 'active' : ''}`}>
+      <button type="button" className="track-row-main" onClick={() => playTrack(track, list)}>
+        {track.coverUrl ? (
+          <img src={track.coverUrl} alt={track.title} className="track-cover" loading="lazy" />
+        ) : (
+          <div className="track-cover cover-fallback">♪</div>
+        )}
+        <div className="track-text">
+          <div className="track-title">{track.title}</div>
+          <div className="track-artist">{track.artists.join(', ') || 'Unknown artist'}</div>
+        </div>
+      </button>
+      <button
+        type="button"
+        className="icon-btn"
+        aria-label="Track options"
+        onClick={() => setActionTarget({ track, removableItemId })}
+      >
+        <MoreHorizontal size={18} />
+      </button>
+    </div>
+  );
+
+  return (
+    <div className="app-shell">
+      {/* Top Safe-Area Header */}
+      <header className="ios-topbar">
+        <div className="topbar-left">
+          <div className="brand-dot">
+            <img src="./icons/loom-white.svg" alt="Loom" />
+          </div>
+          <span className="brand-wordmark">Loom</span>
+        </div>
+        <div className="topbar-right">
+          <button
+            type="button"
+            className={`icon-btn ${remoteTargetId ? 'accent-text' : ''}`}
+            onClick={() => setConnectOpen(true)}
+            aria-label="Loom Connect"
+          >
+            <Laptop2 size={20} />
+          </button>
+          <button
+            type="button"
+            className="avatar-btn"
+            onClick={() => {
+              setActivePlaylist(null);
+              setTab('settings');
+            }}
+            aria-label="Settings"
+          >
+            {user.avatarUrl ? (
+              <img src={user.avatarUrl} alt={user.username} />
+            ) : (
+              <span>{(user.displayName || user.username).slice(0, 1).toUpperCase()}</span>
+            )}
+          </button>
+        </div>
+      </header>
+
+      {/* Main Scrollable Content */}
+      <main className="ios-content">
+        {tab === 'home' && (
+          <div className="page-stack">
+            <h1 className="page-heading">
+              {greeting}, {user.displayName || user.username}
+            </h1>
+
+            {recentTracks.length > 0 && (
+              <section className="section">
+                <h2 className="section-title">Jump Back In</h2>
+                <div className="quick-grid">
+                  {recentTracks.slice(0, 6).map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      className="quick-card"
+                      onClick={() => playTrack(t, recentTracks)}
+                    >
+                      {t.coverUrl ? (
+                        <img src={t.coverUrl} alt={t.title} />
+                      ) : (
+                        <div className="cover-fallback small">♪</div>
+                      )}
+                      <span>{t.title}</span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            <section className="section">
+              <h2 className="section-title">Picked For You</h2>
+              <div className="track-list">
+                {(recommendations.length ? recommendations : recentTracks)
+                  .slice(0, 12)
+                  .map((t, _, arr) => renderTrackRow(t, arr))}
+              </div>
+              {recommendations.length === 0 && recentTracks.length === 0 && (
+                <div className="empty-card">
+                  Search for your favorite tracks to personalize your home feed.
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {tab === 'search' && (
+          <div className="page-stack">
+            <h1 className="page-heading">Search</h1>
+            <form
+              className="search-bar"
+              onSubmit={(e) => {
+                e.preventDefault();
+                runSearch(searchQuery);
+              }}
+            >
+              <Search size={18} />
+              <input
+                type="search"
+                placeholder="Songs, artists, albums..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+            </form>
+
+            {searchLoading ? (
+              <div className="empty-card">Searching...</div>
+            ) : searchResults.length > 0 ? (
+              <section className="section">
+                <h2 className="section-title">Songs</h2>
+                <div className="track-list">
+                  {searchResults.map((t) => renderTrackRow(t, searchResults))}
+                </div>
+              </section>
+            ) : (
+              <>
+                {recentSearches.length > 0 && (
+                  <section className="section">
+                    <h2 className="section-title">Recent Searches</h2>
+                    <div className="chip-wrap">
+                      {recentSearches.map((q) => (
+                        <button
+                          key={q}
+                          type="button"
+                          className="chip-btn"
+                          onClick={() => runSearch(q)}
+                        >
+                          {q}
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                )}
+                <section className="section">
+                  <h2 className="section-title">Browse Genres</h2>
+                  <div className="genre-grid">
+                    {GENRES.map((g, i) => (
+                      <button
+                        key={g}
+                        type="button"
+                        className={`genre-card g-${i % 6}`}
+                        onClick={() => runSearch(g)}
+                      >
+                        {g}
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              </>
+            )}
+          </div>
+        )}
+
+        {tab === 'library' && (
+          <div className="page-stack">
+            {activePlaylist ? (
+              <>
+                <button
+                  type="button"
+                  className="back-link"
+                  onClick={() => setActivePlaylist(null)}
+                >
+                  <ArrowLeft size={18} />
+                  <span>Library</span>
+                </button>
+                <div className="playlist-hero">
+                  <h2>{activePlaylist.playlist.name}</h2>
+                  <span>{activePlaylist.items.length} tracks</span>
+                  <div className="hero-actions">
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      onClick={() => {
+                        const list = activePlaylist.items.map((i) => i.track);
+                        if (list.length) playTrack(list[0], list);
+                      }}
+                    >
+                      <Play size={16} fill="currentColor" />
+                      <span>Play</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      onClick={() => {
+                        const list = activePlaylist.items.map((i) => i.track);
+                        if (list.length) {
+                          setShuffle(true);
+                          playTrack(list[Math.floor(Math.random() * list.length)], list);
+                        }
+                      }}
+                    >
+                      <Shuffle size={16} />
+                      <span>Shuffle</span>
+                    </button>
+                  </div>
+                </div>
+                <div className="track-list">
+                  {activePlaylist.items.map((item) =>
+                    renderTrackRow(
+                      item.track,
+                      activePlaylist.items.map((i) => i.track),
+                      item.id
+                    )
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="row-between">
+                  <h1 className="page-heading">Library</h1>
+                  <div className="row-gap">
+                    <button
+                      type="button"
+                      className="secondary-btn small"
+                      onClick={() => setShowImportModal(true)}
+                    >
+                      <Download size={14} />
+                      <span>Import</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="primary-btn small"
+                      onClick={() => setShowCreateModal(true)}
+                    >
+                      <Plus size={14} />
+                      <span>New</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="segmented-tabs">
+                  <button
+                    type="button"
+                    className={libSub === 'playlists' ? 'active' : ''}
+                    onClick={() => setLibSub('playlists')}
+                  >
+                    Playlists
+                  </button>
+                  <button
+                    type="button"
+                    className={libSub === 'likes' ? 'active' : ''}
+                    onClick={() => setLibSub('likes')}
+                  >
+                    Liked ({likedTracks.length})
+                  </button>
+                  <button
+                    type="button"
+                    className={libSub === 'recent' ? 'active' : ''}
+                    onClick={() => setLibSub('recent')}
+                  >
+                    Recent
+                  </button>
+                </div>
+
+                {libSub === 'playlists' && (
+                  <div className="playlist-grid">
+                    {playlists.map((pl) => (
+                      <button
+                        key={pl.id}
+                        type="button"
+                        className="playlist-card"
+                        onClick={() => openPlaylist(pl)}
+                      >
+                        <div className="playlist-art">
+                          {pl.coverUrl ? (
+                            <img src={pl.coverUrl} alt={pl.name} />
+                          ) : (
+                            <div className="cover-fallback large">♪</div>
+                          )}
+                        </div>
+                        <div className="playlist-name">{pl.name}</div>
+                        <div className="playlist-sub">{pl.trackCount ?? 0} songs</div>
+                      </button>
+                    ))}
+                    {playlists.length === 0 && (
+                      <div className="empty-card">No playlists yet — tap New or Import.</div>
+                    )}
+                  </div>
+                )}
+
+                {libSub === 'likes' && (
+                  <div className="track-list">
+                    {likedTracks.map((t) => renderTrackRow(t, likedTracks))}
+                    {likedTracks.length === 0 && (
+                      <div className="empty-card">Tracks you like will appear here.</div>
+                    )}
+                  </div>
+                )}
+
+                {libSub === 'recent' && (
+                  <div className="track-list">
+                    {recentTracks.map((t) => renderTrackRow(t, recentTracks))}
+                    {recentTracks.length === 0 && (
+                      <div className="empty-card">Your listening history will appear here.</div>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {tab === 'wrapped' && (
+          <div className="page-stack">
+            <h1 className="page-heading">Your Wrapped</h1>
+            <div className="segmented-tabs">
+              {(['7d', '30d', 'all'] as const).map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  className={wrappedPeriod === p ? 'active' : ''}
+                  onClick={() => setWrappedPeriod(p)}
+                >
+                  {p === '7d' ? '7 Days' : p === '30d' ? '30 Days' : 'All Time'}
+                </button>
+              ))}
+            </div>
+            {wrapped ? (
+              <>
+                <div className="wrapped-hero">
+                  <div className="wrapped-stat">
+                    <strong>{Math.round(wrapped.totalMinutes)}</strong>
+                    <span>Minutes</span>
+                  </div>
+                  <div className="wrapped-stat">
+                    <strong>{wrapped.totalStreams}</strong>
+                    <span>Streams</span>
+                  </div>
+                  <div className="wrapped-stat">
+                    <strong>{wrapped.uniqueTracks}</strong>
+                    <span>Unique Songs</span>
+                  </div>
+                </div>
+                {wrapped.topTrack && (
+                  <section className="section">
+                    <h2 className="section-title">Top #1 Most Played</h2>
+                    {renderTrackRow(wrapped.topTrack.track, [wrapped.topTrack.track])}
+                  </section>
+                )}
+                {wrapped.topArtists.length > 0 && (
+                  <section className="section">
+                    <h2 className="section-title">Top Artists</h2>
+                    <div className="artist-rank-list">
+                      {wrapped.topArtists.slice(0, 6).map((a, i) => (
+                        <div key={a.name} className="artist-rank-row">
+                          <span className="rank-num">{i + 1}</span>
+                          <strong>{a.name}</strong>
+                          <span className="rank-plays">{a.playCount} plays</span>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+              </>
+            ) : (
+              <div className="empty-card">Loading your listening stats...</div>
+            )}
+          </div>
+        )}
+
+        {tab === 'settings' && (
+          <div className="page-stack">
+            <h1 className="page-heading">Settings</h1>
+
+            <section className="settings-card">
+              <h3>Appearance</h3>
+              <div className="row-between">
+                <span>Theme</span>
+                <button
+                  type="button"
+                  className="secondary-btn small"
+                  onClick={() => setDarkMode(!darkMode)}
+                >
+                  {darkMode ? <Moon size={15} /> : <Sun size={15} />}
+                  <span>{darkMode ? 'Dark' : 'Light'}</span>
+                </button>
+              </div>
+              <div className="accent-swatches">
+                {ACCENT_PRESETS.map((p) => (
+                  <button
+                    key={p.hex}
+                    type="button"
+                    className={`swatch ${accentHex === p.hex ? 'active' : ''}`}
+                    style={{ backgroundColor: p.hex }}
+                    aria-label={p.name}
+                    onClick={() => setAccentHex(p.hex)}
+                  />
+                ))}
+              </div>
+            </section>
+
+            <section className="settings-card">
+              <h3>Profile</h3>
+              <div className="profile-form">
+                <input
+                  type="text"
+                  value={displayNameDraft}
+                  onChange={(e) => setDisplayNameDraft(e.target.value)}
+                  placeholder="Display name"
+                />
+                <button
+                  type="button"
+                  className="primary-btn small"
+                  onClick={async () => {
+                    try {
+                      const updated = await api.updateProfile(token, {
+                        displayName: displayNameDraft.trim(),
+                      });
+                      setUser(updated);
+                      showToast('Profile saved');
+                    } catch {
+                      showToast('Could not update profile', true);
+                    }
+                  }}
+                >
+                  Save
+                </button>
+              </div>
+            </section>
+
+            <button type="button" className="danger-btn full" onClick={handleSignOut}>
+              <LogOut size={16} />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        )}
+      </main>
+
+      {/* Floating Mini Player */}
+      {currentTrack && !nowPlayingOpen && (
+        <div className="mini-player" onClick={() => setNowPlayingOpen(true)}>
+          {currentTrack.coverUrl ? (
+            <img src={currentTrack.coverUrl} alt={currentTrack.title} className="mini-cover" />
+          ) : (
+            <div className="mini-cover cover-fallback">♪</div>
+          )}
+          <div className="mini-meta">
+            <div className="mini-title">{currentTrack.title}</div>
+            <div className="mini-sub">
+              {remoteDeviceName
+                ? `Listening on ${remoteDeviceName}`
+                : currentTrack.artists.join(', ') || 'Unknown artist'}
+            </div>
+          </div>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              handleToggleLike(currentTrack);
+            }}
+          >
+            <Heart
+              size={18}
+              fill={likedIds.has(currentTrack.id) ? 'var(--accent)' : 'none'}
+              color={likedIds.has(currentTrack.id) ? 'var(--accent)' : 'currentColor'}
+            />
+          </button>
+          <button
+            type="button"
+            className="mini-play-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              togglePlay();
+            }}
+          >
+            {isPlaying ? <Pause size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" />}
+          </button>
+        </div>
+      )}
+
+      {/* iOS Frosted Bottom Tab Bar */}
+      <nav className="ios-tabbar">
+        {(
+          [
+            { key: 'home', label: 'Home', Icon: Home },
+            { key: 'search', label: 'Search', Icon: Search },
+            { key: 'library', label: 'Library', Icon: Library },
+            { key: 'wrapped', label: 'Wrapped', Icon: BarChart3 },
+            { key: 'settings', label: 'Settings', Icon: Settings },
+          ] as const
+        ).map(({ key, label, Icon }) => (
+          <button
+            key={key}
+            type="button"
+            className={`tab-item ${tab === key ? 'active' : ''}`}
+            onClick={() => {
+              setActivePlaylist(null);
+              setTab(key);
+            }}
+          >
+            <Icon size={21} />
+            <span>{label}</span>
+          </button>
+        ))}
+      </nav>
+
+      {/* Fullscreen Now Playing + Synced / Visual Lyrics */}
+      {nowPlayingOpen && currentTrack && (
+        <NowPlayingOverlay
+          track={currentTrack}
+          isPlaying={isPlaying}
+          isLoading={audioLoading}
+          positionMs={positionMs}
+          durationMs={durationMs}
+          shuffle={shuffle}
+          repeat={repeat}
+          isLiked={likedIds.has(currentTrack.id)}
+          lyrics={lyrics}
+          lyricsLoading={lyricsLoading}
+          remoteDeviceName={remoteDeviceName}
+          onClose={() => setNowPlayingOpen(false)}
+          onTogglePlay={togglePlay}
+          onNext={playNext}
+          onPrev={playPrev}
+          onSeek={seekTo}
+          onToggleShuffle={() => setShuffle((s) => !s)}
+          onToggleRepeat={() => setRepeat((r) => !r)}
+          onToggleLike={() => handleToggleLike(currentTrack)}
+          onOpenQueue={() => setQueueOpen(true)}
+          onOpenStudio={() => setStudioOpen(true)}
+          onOpenConnect={() => setConnectOpen(true)}
+          onReportWrongAudio={() => handleReportWrongAudio(currentTrack)}
+        />
+      )}
+
+      {/* Modals & Sheets */}
+      {actionTarget && (
+        <TrackActionSheet
+          track={actionTarget.track}
+          isLiked={likedIds.has(actionTarget.track.id)}
+          removableItemId={actionTarget.removableItemId}
+          onClose={() => setActionTarget(null)}
+          onPlayNext={() => {
+            setQueue((prev) => {
+              const curIdx = currentTrack ? prev.findIndex((t) => t.id === currentTrack.id) : -1;
+              const copy = [...prev];
+              copy.splice(Math.max(0, curIdx + 1), 0, actionTarget.track);
+              return copy;
+            });
+            showToast(`Playing "${actionTarget.track.title}" next`);
+          }}
+          onAddToQueue={() => {
+            setQueue((prev) => [...prev, actionTarget.track]);
+            showToast(`Added "${actionTarget.track.title}" to queue`);
+          }}
+          onStartRadio={() => handleStartRadio(actionTarget.track)}
+          onToggleLike={() => handleToggleLike(actionTarget.track)}
+          onAddToPlaylist={() => {
+            const tr = actionTarget.track;
+            setActionTarget(null);
+            setPlaylistPickerTrack(tr);
+          }}
+          onReportWrongAudio={() => handleReportWrongAudio(actionTarget.track)}
+          onRemoveFromPlaylist={
+            actionTarget.removableItemId && activePlaylist
+              ? async () => {
+                  await api
+                    .removeTrackFromPlaylist(
+                      token,
+                      activePlaylist.playlist.id,
+                      actionTarget.removableItemId!
+                    )
+                    .catch(() => undefined);
+                  setActivePlaylist((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          items: prev.items.filter((i) => i.id !== actionTarget.removableItemId),
+                        }
+                      : null
+                  );
+                }
+              : undefined
+          }
+        />
+      )}
+
+      {studioOpen && (
+        <StudioToolsSheet
+          fx={fx}
+          sleepRemainingSec={sleepRemainingSec}
+          sleepEndOfTrack={sleepEndOfTrack}
+          onChangeFx={(next) => {
+            setFx(next);
+            engine.applyFx(next);
+          }}
+          onSetSleepMinutes={(mins) => {
+            setSleepEndOfTrack(false);
+            if (mins === null) {
+              setSleepEndAt(null);
+              engine.setVolume(1);
+              showToast('Sleep timer cancelled');
+            } else {
+              setSleepEndAt(Date.now() + mins * 60 * 1000);
+              showToast(`Sleep timer set for ${mins} min`);
+            }
+          }}
+          onToggleSleepEndOfTrack={() => {
+            setSleepEndAt(null);
+            setSleepEndOfTrack((v) => !v);
+          }}
+          onClose={() => setStudioOpen(false)}
+        />
+      )}
+
+      {connectOpen && (
+        <ConnectSheet
+          devices={connectDevices}
+          myDeviceId={myDeviceId}
+          remoteTargetId={remoteTargetId}
+          online={connectOnline}
+          onSelectDevice={handleSelectConnectDevice}
+          onClose={() => setConnectOpen(false)}
+        />
+      )}
+
+      {queueOpen && (
+        <QueueSheet
+          queue={queue}
+          currentTrackId={currentTrack?.id ?? null}
+          onPlayTrack={(t) => playTrack(t)}
+          onRemoveAt={(idx) => setQueue((prev) => prev.filter((_, i) => i !== idx))}
+          onClose={() => setQueueOpen(false)}
+        />
+      )}
+
+      {playlistPickerTrack && (
+        <PlaylistPickerSheet
+          playlists={playlists}
+          onPick={async (pl) => {
+            await api
+              .addTrackToPlaylist(token, pl.id, playlistPickerTrack.id)
+              .then(() => showToast(`Added to "${pl.name}"`))
+              .catch(() => showToast('Failed to add to playlist', true));
+          }}
+          onClose={() => setPlaylistPickerTrack(null)}
+        />
+      )}
+
+      {showCreateModal && (
+        <div className="sheet-backdrop" onClick={() => setShowCreateModal(false)}>
+          <form
+            className="sheet-panel"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleCreatePlaylist}
+          >
+            <div className="sheet-handle" />
+            <h3>New Playlist</h3>
+            <input
+              type="text"
+              placeholder="Playlist name"
+              value={newPlaylistName}
+              onChange={(e) => setNewPlaylistName(e.target.value)}
+              autoFocus
+              required
+            />
+            <button type="submit" className="primary-btn full">
+              Create
+            </button>
+          </form>
+        </div>
+      )}
+
+      {showImportModal && (
+        <div className="sheet-backdrop" onClick={() => setShowImportModal(false)}>
+          <form
+            className="sheet-panel"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleImportPlaylist}
+          >
+            <div className="sheet-handle" />
+            <h3>Import Playlist</h3>
+            <input
+              type="url"
+              placeholder="Paste Spotify, YouTube or Apple Music URL"
+              value={importUrl}
+              onChange={(e) => setImportUrl(e.target.value)}
+              autoFocus
+              required
+            />
+            <button type="submit" className="primary-btn full">
+              Start Import
+            </button>
+          </form>
+        </div>
+      )}
+
+      {toast && <div className={`ios-toast ${toast.err ? 'err' : ''}`}>{toast.msg}</div>}
+    </div>
+  );
+};

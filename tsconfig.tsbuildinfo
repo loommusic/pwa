@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/api.ts","./src/audioengine.ts","./src/main.tsx","./src/platform.ts","./src/types.ts","./src/components/authscreen.tsx","./src/components/nowplayingoverlay.tsx","./src/components/platformgate.tsx","./src/components/sheets.tsx"],"errors":true,"version":"5.9.3"}
