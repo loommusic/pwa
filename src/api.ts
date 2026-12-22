@@ -45,7 +45,7 @@ export async function loginWithPassword(
 ): Promise<{ token: string; user: UserProfile }> {
   return apiFetch('/auth/login', null, {
     method: 'POST',
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify({ identifier: email, password }),
   });
 }
 
