@@ -44,6 +44,7 @@ function normTitle(s: string): string {
   return fold(s)
     .split('(')[0]
     .split('[')[0]
+    .split(/\s+-\s+/)[0]
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -189,69 +190,76 @@ async function findVideoIds(
   artist: string,
   targetDurMs: number
 ): Promise<string[]> {
-  const query = `${title} ${artist}`.trim();
+  const cleanTitle = normTitle(title);
+  const queries = [`${title} ${artist}`.trim()];
+  if (cleanTitle && cleanTitle !== fold(title).trim()) {
+    const q2 = `${cleanTitle} ${artist}`.trim();
+    if (!queries.includes(q2)) queries.push(q2);
+  }
   const cands: Array<{ vid: string; score: number }> = [];
 
-  // 1. YouTube Music official Songs (SOCS=CAI skips EU consent wall on Cloudflare EU edge!)
-  try {
-    const res = await fetch('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': WEB_UA,
-        Origin: 'https://music.youtube.com',
-        Cookie: 'SOCS=CAI',
-      },
-      body: JSON.stringify({
-        context: {
-          client: { clientName: 'WEB_REMIX', clientVersion: '1.20250317.01.00', hl: 'en', gl: 'US' },
+  for (const query of queries) {
+    // 1. YouTube Music official Songs (SOCS=CAI skips EU consent wall on Cloudflare EU edge!)
+    try {
+      const res = await fetch('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': WEB_UA,
+          Origin: 'https://music.youtube.com',
+          Cookie: 'SOCS=CAI',
         },
-        query,
-        params: 'EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D',
-      }),
-    });
-    if (res.ok) {
-      const json = await res.json();
-      const walk = (o: unknown) => {
-        if (!o || typeof o !== 'object') return;
-        if (Array.isArray(o)) {
-          o.forEach(walk);
-          return;
-        }
-        const rec = o as Record<string, unknown>;
-        if (rec.musicResponsiveListItemRenderer) {
-          const r = rec.musicResponsiveListItemRenderer as Record<string, unknown>;
-          const vid = extractVideoId(r);
-          if (vid) {
-            const texts: string[] = [];
-            collectTexts(r, texts);
-            let durMs = 0;
-            for (const t of texts) {
-              const d = parseDurMs(t);
-              if (d > 0) durMs = d;
-            }
-            const sc = scoreCandidate(
-              texts[0] || '',
-              texts.join(' '),
-              durMs,
-              title,
-              artist,
-              targetDurMs,
-              145
-            );
-            cands.push({ vid, score: sc });
+        body: JSON.stringify({
+          context: {
+            client: { clientName: 'WEB_REMIX', clientVersion: '1.20250317.01.00', hl: 'en', gl: 'US' },
+          },
+          query,
+          params: 'EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D',
+        }),
+      });
+      if (res.ok) {
+        const json = await res.json();
+        const walk = (o: unknown) => {
+          if (!o || typeof o !== 'object') return;
+          if (Array.isArray(o)) {
+            o.forEach(walk);
+            return;
           }
-        }
-        Object.values(rec).forEach(walk);
-      };
-      walk(json);
+          const rec = o as Record<string, unknown>;
+          if (rec.musicResponsiveListItemRenderer) {
+            const r = rec.musicResponsiveListItemRenderer as Record<string, unknown>;
+            const vid = extractVideoId(r);
+            if (vid) {
+              const texts: string[] = [];
+              collectTexts(r, texts);
+              let durMs = 0;
+              for (const t of texts) {
+                const d = parseDurMs(t);
+                if (d > 0) durMs = d;
+              }
+              const sc = scoreCandidate(
+                texts[0] || '',
+                texts.join(' '),
+                durMs,
+                title,
+                artist,
+                targetDurMs,
+                145
+              );
+              cands.push({ vid, score: sc });
+            }
+          }
+          Object.values(rec).forEach(walk);
+        };
+        walk(json);
+      }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
-  }
 
-  // 2. Fallback: Standard YouTube WEB search if YTM Songs returned no strong match
-  if (!cands.some((c) => c.score >= 180)) {
+    if (cands.some((c) => c.score >= 180)) break;
+
+    // 2. Fallback: Standard YouTube WEB search if YTM Songs returned no strong match
     try {
       const res = await fetch('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
         method: 'POST',
@@ -308,6 +316,8 @@ async function findVideoIds(
     } catch {
       // ignore
     }
+
+    if (cands.some((c) => c.score >= 180)) break;
   }
 
   cands.sort((a, b) => b.score - a.score);
@@ -449,8 +459,29 @@ async function resolveAndFetchStream(
     if (hit) return hit;
   }
 
-  // 2. ANDROID_VR fallback
+  // 2. IOS client fallback (high reliability on tracks where VISIONOS/ANDROID_VR get LOGIN_REQUIRED or 403)
   const vNow = cachedVisitor?.id ?? null;
+  const iosHit = await tryClient({
+    name: 'IOS',
+    cid: '5',
+    ver: IOS_VERSION,
+    ua: IOS_UA,
+    visitor: vNow,
+    clientObj: {
+      clientName: 'IOS',
+      clientVersion: IOS_VERSION,
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      osName: 'iPhone',
+      osVersion: '18.3.2.22D82',
+      ...(vNow ? { visitorData: vNow } : {}),
+      hl: 'en',
+      gl: 'US',
+    },
+  });
+  if (iosHit) return iosHit;
+
+  // 3. ANDROID_VR fallback
   return tryClient({
     name: 'ANDROID_VR',
     cid: '28',
@@ -540,11 +571,11 @@ async function resolveSoundCloudStream(
       const scUser = fold(it.user?.username || '').trim();
       const artistLow = fold(artist).trim();
       if (scTitle.includes(' x ') && !tLow.includes(' x ')) continue;
-      // Only trust SoundCloud fallback if it's the official artist account OR matches duration tightly (±8s)
+      // Only trust SoundCloud fallback if it's the official artist account OR matches duration tightly (±15s)
       const isOfficialUser = artistLow.length > 0 && (scUser === artistLow || scUser.includes(artistLow));
-      const durOk = targetDurMs > 0 && Math.abs(targetDurMs - (it.duration || 0)) <= 8_000;
+      const durOk = targetDurMs > 0 && Math.abs(targetDurMs - (it.duration || 0)) <= 15_000;
       if (!isOfficialUser && !durOk) continue;
-      if (sc < 210) continue;
+      if (sc < 195) continue;
       const trans = (it.media?.transcodings ?? []).filter(
         (t) =>
           !t.snipped &&
@@ -618,7 +649,10 @@ export default {
           headers: corsHeaders({ 'Content-Type': 'application/json' }),
         });
       }
-      return Response.redirect(scUrl, 302);
+      return new Response(null, {
+        status: 302,
+        headers: corsHeaders({ Location: scUrl }),
+      });
     }
 
     return new Response(JSON.stringify({ error: 'No playable stream found', debugLog }, null, 2), {

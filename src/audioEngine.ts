@@ -1,3 +1,4 @@
+import Hls from 'hls.js';
 import type { ClientAudioSource } from './audioResolver';
 import type { ApiTrack, StudioFxState } from './types';
 
@@ -47,6 +48,8 @@ export class LoomIosAudioEngine {
   private callbacks: EngineCallbacks | null = null;
   private currentUrl = '';
   private retryCount = 0;
+  private triedHls = false;
+  private hls: Hls | null = null;
   private ctx: AudioContext | null = null;
   private filters: BiquadFilterNode[] = [];
   private dryGain: GainNode | null = null;
@@ -87,9 +90,18 @@ export class LoomIosAudioEngine {
     });
     this.audio.addEventListener('ended', () => this.callbacks?.onEnded());
     this.audio.addEventListener('error', () => {
+      // If Android Chrome / Chromium received a SoundCloud HLS (.m3u8) redirect that <audio> can't play natively,
+      // seamlessly hand off to hls.js on the exact same <audio> element!
+      if (this.currentUrl && !this.triedHls && Hls.isSupported()) {
+        this.triedHls = true;
+        this.tryAttachHls(this.currentUrl);
+        return;
+      }
       // Auto-retry up to 2 times on Worker URLs in case a Cloudflare PoP hit YouTube bot-check
       if (this.currentUrl && this.retryCount < 2) {
         this.retryCount += 1;
+        this.triedHls = false;
+        this.destroyHls();
         const sep = this.currentUrl.includes('?') ? '&' : '?';
         this.audio.src = `${this.currentUrl}${sep}_r=${this.retryCount}_${Date.now()}`;
         this.audio.load();
@@ -98,6 +110,38 @@ export class LoomIosAudioEngine {
       }
       this.callbacks?.onError('Could not play audio stream');
     });
+  }
+
+  private destroyHls(): void {
+    if (this.hls) {
+      this.hls.destroy();
+      this.hls = null;
+    }
+  }
+
+  private tryAttachHls(url: string): void {
+    this.destroyHls();
+    const hls = new Hls({ enableWorker: true, lowLatencyMode: false });
+    this.hls = hls;
+    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      this.audio.play().catch(() => undefined);
+    });
+    hls.on(Hls.Events.ERROR, (_ev, data) => {
+      if (data.fatal) {
+        this.destroyHls();
+        if (this.retryCount < 2) {
+          this.retryCount += 1;
+          const sep = url.includes('?') ? '&' : '?';
+          this.audio.src = `${url}${sep}_r=${this.retryCount}_${Date.now()}`;
+          this.audio.load();
+          this.audio.play().catch(() => undefined);
+        } else {
+          this.callbacks?.onError('Could not play audio stream');
+        }
+      }
+    });
+    hls.loadSource(url);
+    hls.attachMedia(this.audio);
   }
 
   setCallbacks(cb: EngineCallbacks): void {
@@ -167,9 +211,11 @@ export class LoomIosAudioEngine {
   }
 
   loadSource(source: ClientAudioSource, track: ApiTrack, fx: StudioFxState, startMs = 0): void {
+    this.destroyHls();
     this.updateMediaSession(track);
     this.currentUrl = source.url;
     this.retryCount = 0;
+    this.triedHls = false;
     if (source.corsFriendly) {
       this.audio.crossOrigin = 'anonymous';
       this.ensureDsp();
